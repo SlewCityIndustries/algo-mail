@@ -5,23 +5,26 @@ import { PeraWalletConnect } from '@perawallet/connect';
 import algosdk from 'algosdk';
 
 const pera = new PeraWalletConnect();
-export type Build = (sender: string) => Promise<{ txn: string; authAddr: string | null }>;
+export type Build = (sender: string) => Promise<{ txns: string[]; authAddr: string | null }>;
 
-/** Connects Pera if needed, lets it sign the payment built by the server, and returns the signed bytes. */
-export async function signWithPera(build: Build): Promise<string> {
+/**
+ * Connects Pera if needed, lets it sign the transactions built by the server (the postage and the service fee, as
+ * one atomic group), and returns the signed bytes, in the same order.
+ */
+export async function signWithPera(build: Build): Promise<string[]> {
   let accounts = await pera.reconnectSession().catch(() => [] as string[]);
   if (!accounts.length) accounts = await pera.connect();
   const sender = accounts[0]!;
-  const { txn: encoded, authAddr } = await build(sender);
-  const txn = algosdk.decodeUnsignedTransaction(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)));
+  const { txns: encoded, authAddr } = await build(sender);
+  const txns = encoded.map((e) => algosdk.decodeUnsignedTransaction(Uint8Array.from(atob(e), (c) => c.charCodeAt(0))));
   if (authAddr && !accounts.includes(authAddr)) {
     throw new Error(`This account is rekeyed. Connect ${authAddr.slice(0, 8)}… in Pera as well, then try again.`);
   }
   // For a rekeyed account Pera 8 needs the signing key's address in both fields; any other form is refused.
-  const request = authAddr ? { txn, signers: [authAddr], authAddr } : { txn, signers: [sender] };
-  const [signed] = await pera.signTransaction([[request]]);
-  if (!signed) throw new Error('Pera returned no signature.');
-  return btoa(String.fromCharCode(...signed));
+  const requests = txns.map((txn) => (authAddr ? { txn, signers: [authAddr], authAddr } : { txn, signers: [sender] }));
+  const signed = await pera.signTransaction([requests]);
+  if (signed.length !== txns.length) throw new Error('Pera did not sign every transaction.');
+  return signed.map((b) => btoa(String.fromCharCode(...b)));
 }
 export const forgetPera = (): Promise<unknown> => pera.disconnect().catch(() => {});
 

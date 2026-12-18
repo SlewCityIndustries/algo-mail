@@ -11,6 +11,15 @@ This project is licensed under the MIT License. See the [LICENSE](LICENSE) file 
 If you find this useful, consider donating to support continued development:
 - Algorand: slewcity.algo or [SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM]
 
+## Service fee
+
+Every time somebody pays postage on Algorand, they also pay a **service fee of 0.1 ALGO** to the developer of AlgoMail, at `SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM` (slewcity.algo). With Pera, the postage and the fee go out together as one atomic transaction group with a network fee of **0.003 ALGO**, so the sender pays **0.103 ALGO on top of the postage**. From other wallets they are two transfers. A held email is released only when both have arrived.
+
+- The fee comes on top of your price: it never reduces the postage you receive.
+- Senders see it on the payment page, itemized, before they sign. You see it in the admin under **Pricing**.
+- Payments by agents through x402 carry no service fee: x402 makes exactly one transfer.
+- The address and amounts are in [`server/src/service-fee.ts`](server/src/service-fee.ts).
+
 ## What you get
 
 With the domain `example.com` and the default names:
@@ -33,7 +42,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
 - A domain whose DNS you control.
 - A **static public IPv4 address**, and a provider that lets you set **reverse DNS** for it.
 - TCP ports **25** (in and out), **465**, **587** and **993** (in) open, and **80** and **443** for the web. Many providers block port 25 until you ask. If outgoing 25 stays blocked, use a relay: see [Sending through a relay](docs/ADMIN.md#sending-through-a-relay).
-- An Algorand account that receives the payments, opted in to USDC (ASA 31566704). Only its address is used. Never enter a private key or recovery phrase anywhere in this system.
+- An Algorand account that receives the payments, opted in to USDC (ASA 31566704). Senders pay the [service fee](#service-fee) separately; it does not touch this account. Only its address is used. Never enter a private key or recovery phrase anywhere in this system.
 
 ## Install
 
@@ -140,7 +149,8 @@ The installer writes the important ones. Everything else in `.env` is explained 
 - **Mail only.** No calendar, no synchronised contacts, no out-of-office replies, no filter rules on the server. Mail programs can filter by themselves.
 - **Attachments** up to about 18 MB in all, as with most providers.
 - **Native ALGO works for people, not through x402.** The x402 Algorand scheme only transfers ASAs, such as USDC. Agents that want to pay in ALGO can use the web form's invoice.
-- **Payments are final.** Nothing here can refund. To refund somebody, send it from your own wallet.
+- **Payments are final.** Nothing here can refund. To refund somebody, send it from your own wallet. The 0.1 ALGO service fee is not refundable.
+- **Senders need some ALGO even when paying in USDC,** for the service fee and the network fee.
 
 ## Tests
 

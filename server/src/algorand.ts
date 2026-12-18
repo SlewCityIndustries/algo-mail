@@ -3,6 +3,7 @@
 
 import algosdk from 'algosdk';
 import { algodUrl, algorandCaip2, indexerUrl, NETWORKS, type Settings } from './settings.js';
+import { SERVICE_FEE } from './service-fee.js';
 
 /** The parts of a transfer that matter for a payment, whichever node or format it came from. */
 export interface Transfer {
@@ -13,6 +14,12 @@ export const NOTE_PREFIX = 'algomail:';
 export const invoiceNote = (messageId: string): string => `${NOTE_PREFIX}${messageId}`;
 export function messageIdFromNote(note: string): string | null {
   return /^algomail:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(note)?.[1] ?? null;
+}
+/** The note of the service fee transfer that belongs to a message. "algomail-" never matches the prefix "algomail:". */
+export const FEE_NOTE_PREFIX = 'algomail-fee:';
+export const feeNote = (messageId: string): string => `${FEE_NOTE_PREFIX}${messageId}`;
+export function messageIdFromFeeNote(note: string): string | null {
+  return /^algomail-fee:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(note)?.[1] ?? null;
 }
 
 /** Some services write the genesis hash in full, others cut it to CAIP-2's 32 characters. Both mean the same. */
@@ -54,9 +61,9 @@ export async function lookupTransfer(indexer: string, txid: string): Promise<{ t
   return { transfer: null, round: Number((await indexerGet(indexer, '/health'))?.round ?? 0) };
 }
 
-/** All transfers to `address` that carry our note, from `minRound` on. */
+/** All transfers to `address` whose note starts with `prefix` (postage by default), from `minRound` on. */
 export async function findInvoiceTransfers(
-  indexer: string, address: string, minRound: number | null,
+  indexer: string, address: string, minRound: number | null, prefix = NOTE_PREFIX,
 ): Promise<{ transfers: Transfer[]; round: number }> {
   const transfers: Transfer[] = [];
   // The first look starts about an hour back. Payments cannot be older than the quote that named this address.
@@ -66,7 +73,7 @@ export async function findInvoiceTransfers(
   do {
     const page = await indexerGet(indexer,
       `/v2/accounts/${address}/transactions?limit=500&min-round=${from}` +
-      `&note-prefix=${encodeURIComponent(Buffer.from(NOTE_PREFIX).toString('base64'))}${next}`);
+      `&note-prefix=${encodeURIComponent(Buffer.from(prefix).toString('base64'))}${next}`);
     if (!page) break;
     for (const t of page.transactions ?? []) {
       const transfer = fromIndexer(t);
@@ -78,30 +85,39 @@ export async function findInvoiceTransfers(
   return { transfers, round };
 }
 
-/** An unsigned payment for the browser wallet, plus the key that has to sign it. */
-export async function buildPayment(
-  s: Settings, p: { sender: string; receiver: string; assetId: string; amount: bigint; note: string },
-): Promise<{ txn: string; authAddr: string | null }> {
+export interface PaymentPart { receiver: string; assetId: string; amount: bigint; note: string }
+
+/**
+ * Unsigned transfers for the browser wallet, plus the key that has to sign them. Several parts (the postage and the
+ * service fee) become one atomic group: both confirm or neither does. The group's whole network fee sits on its
+ * last transfer (fee pooling): 0.003 ALGO for the two.
+ */
+export async function buildPayments(s: Settings, sender: string, parts: PaymentPart[]): Promise<{ txns: string[]; authAddr: string | null }> {
+  if (!parts.length) throw new Error('Nothing to pay');
   const client = algod(s);
   const [suggestedParams, account] = await Promise.all([
-    client.getTransactionParams().do(), client.accountInformation(p.sender).exclude('all').do(),
+    client.getTransactionParams().do(), client.accountInformation(sender).exclude('all').do(),
   ]);
   const authAddr = account.authAddr?.toString() ?? null;   // set when the account was rekeyed
-  if (authAddr) {
-    // A post-quantum signature needs 3× the minimum fee. Pera raises it for a post-quantum sender, but not when
-    // the post-quantum key signs for a rekeyed account, so pay it up front. Which key type signs is not on chain.
-    suggestedParams.flatFee = true;
-    suggestedParams.fee = BigInt(suggestedParams.minFee) * 3n;
-  }
-  const common = { sender: p.sender, receiver: p.receiver, amount: p.amount, note: new TextEncoder().encode(p.note), suggestedParams };
-  const txn = p.assetId === '0'
-    ? algosdk.makePaymentTxnWithSuggestedParamsFromObject(common)
-    : algosdk.makeAssetTransferTxnWithSuggestedParamsFromObject({ ...common, assetIndex: BigInt(p.assetId) });
-  return { txn: Buffer.from(algosdk.encodeUnsignedTransaction(txn)).toString('base64'), authAddr };
+  const minFee = BigInt(suggestedParams.minFee);
+  // A post-quantum signature needs 3× the minimum fee. Pera raises it for a post-quantum sender, but not when
+  // the post-quantum key signs for a rekeyed account, so pay it up front. Which key type signs is not on chain.
+  const total = authAddr ? minFee * 3n * BigInt(parts.length)
+    : parts.length > 1 ? [SERVICE_FEE.groupNetworkFeeMicroAlgos, minFee * BigInt(parts.length)].reduce((x, y) => (x > y ? x : y))
+    : null;
+  const txns = parts.map((p, i) => {
+    const params = total === null ? suggestedParams : { ...suggestedParams, flatFee: true, fee: i === parts.length - 1 ? total : 0n };
+    const common = { sender, receiver: p.receiver, amount: p.amount, note: new TextEncoder().encode(p.note), suggestedParams: params };
+    return p.assetId === '0'
+      ? algosdk.makePaymentTxnWithSuggestedParamsFromObject(common)
+      : algosdk.makeAssetTransferTxnWithSuggestedParamsFromObject({ ...common, assetIndex: BigInt(p.assetId) });
+  });
+  if (txns.length > 1) algosdk.assignGroupID(txns);
+  return { txns: txns.map((t) => Buffer.from(algosdk.encodeUnsignedTransaction(t)).toString('base64')), authAddr };
 }
 
 /** Reads a signed transfer. The txid comes from these bytes: wallets may change the fee, and with it the id. */
-export function decodeSigned(blob: Uint8Array): Transfer & { network: string; lastValid: number } {
+export function decodeSigned(blob: Uint8Array): Transfer & { network: string; lastValid: number; group: string } {
   const { txn } = algosdk.decodeSignedTransaction(blob);
   const pay = txn.payment;
   const axfer = txn.assetTransfer;
@@ -115,11 +131,12 @@ export function decodeSigned(blob: Uint8Array): Transfer & { network: string; la
     note: Buffer.from(txn.note).toString('utf8'),
     network: `algorand:${Buffer.from(txn.genesisHash ?? []).toString('base64url').slice(0, 32)}`,
     lastValid: Number(txn.lastValid),
+    group: txn.group ? Buffer.from(txn.group).toString('base64') : '',
   };
 }
 
-/** Sends a signed transaction and waits until it is in a block. */
-export async function broadcast(s: Settings, blob: Uint8Array, txid: string): Promise<number> {
+/** Sends a signed transaction, or a signed group, and waits until `txid` is in a block. */
+export async function broadcast(s: Settings, blob: Uint8Array | Uint8Array[], txid: string): Promise<number> {
   const client = algod(s);
   await client.sendRawTransaction(blob).do();
   const result = await algosdk.waitForConfirmation(client, txid, 10);

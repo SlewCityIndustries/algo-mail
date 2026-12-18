@@ -18,6 +18,7 @@ import { addWhitelist } from '../src/whitelist.js';
 import { createInvite, ensureRoleAliases } from '../src/accounts.js';
 import { saveSettings, settingsSchema, NETWORKS } from '../src/settings.js';
 import { quotesFor, reconcileX402, watchPayments } from '../src/payments.js';
+import { SERVICE_FEE } from '../src/service-fee.js';
 import { getSettings } from '../src/settings.js';
 import { cleanup } from '../src/messages.js';
 import { buildForward, checkAuth } from '../src/mime.js';
@@ -42,12 +43,15 @@ const resolver = async (name: string, type: string) => {
   if (!found) throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
   return found.map((t) => [t]);
 };
-const chain = { round: 5000, txs: new Map<string, any>(), accounts: new Map<string, { amount: number; assets: string[] }>() };
+const chain = { round: 5000, txs: new Map<string, any>(), accounts: new Map<string, { amount: number; assets: string[] }>(),
+  /** Signed transactions the fake node reports as confirmed, by txid. */
+  confirmed: new Map<string, Uint8Array>(), sent: [] as Buffer[] };
 const fac = { verify: { isValid: true } as any, settle: null as null | ((txid: string) => { status: number; body: any } | 'hang'), settles: 0 };
 let world: Server;
 function startWorld(): Promise<number> {
   world = createServer((req, res) => {
     let body = '';
+    req.setEncoding('latin1');
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       const url = new URL(req.url!, 'http://x');
@@ -62,6 +66,24 @@ function startWorld(): Promise<number> {
         return r === 'hang' ? res.destroy() : send(r.status, r.body);
       }
       if (url.pathname === '/health') return send(200, { round: chain.round });
+      // Algorand node: just enough for building, sending and confirming a payment group.
+      if (url.pathname === '/v2/transactions/params') {
+        return send(200, { 'consensus-version': 'future', fee: 0, 'genesis-hash': 'SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI=', 'genesis-id': 'testnet-v1.0', 'last-round': chain.round, 'min-fee': 1000 });
+      }
+      if (url.pathname === '/v2/status') {
+        return send(200, { 'catchup-time': 0, 'last-round': chain.round, 'last-version': 'future', 'next-version': 'future', 'next-version-round': chain.round + 1,
+          'next-version-supported': true, 'stopped-at-unsupported-round': false, 'time-since-last-round': 0 });
+      }
+      if (url.pathname.startsWith('/v2/status/wait-for-block-after/')) return send(200, { 'catchup-time': 0, 'last-round': ++chain.round, 'last-version': 'future',
+        'next-version': 'future', 'next-version-round': chain.round + 1, 'next-version-supported': true, 'stopped-at-unsupported-round': false, 'time-since-last-round': 0 });
+      if (url.pathname === '/v2/transactions' && req.method === 'POST') { chain.sent.push(Buffer.from(body, 'latin1')); return send(200, { txId: 'X' }); }
+      const pending = /^\/v2\/transactions\/pending\/(\w+)$/.exec(url.pathname);
+      if (pending) {
+        const blob = chain.confirmed.get(pending[1]!);
+        if (!blob) return send(404, {});
+        res.writeHead(200, { 'content-type': 'application/msgpack' });
+        return res.end(algosdk.encodeMsgpack(new algosdk.modelsv2.PendingTransactionResponse({ poolError: '', txn: algosdk.decodeSignedTransaction(blob), confirmedRound: chain.round })));
+      }
       const byId = /^\/v2\/transactions\/(\w+)$/.exec(url.pathname);
       if (byId) { const t = chain.txs.get(byId[1]!); return t ? send(200, { 'current-round': chain.round, transaction: t }) : send(404, {}); }
       const account = /^\/v2\/accounts\/(\w+)$/.exec(url.pathname);
@@ -198,6 +220,9 @@ test('a forwarding loop is stopped', async () => {
 });
 
 // ---- Paying on chain ----------------------------------------------------------------------------------------
+/** The 0.1 ALGO service fee for a message, as a transfer on chain. */
+const payFee = (id: string, o: { amount?: number; receiver?: string } = {}) =>
+  putOnChain({ note: `algomail-fee:${id}`, amount: o.amount ?? 100_000, asset: '0', receiver: o.receiver ?? SERVICE_FEE.address });
 async function heldWithQuote() {
   const m = await mailFrom({ from: `u${++serial}@friend.test` });
   const quote = (await quotesFor(pool, await getSettings(pool), m as any)).find((q) => q.asset_id === USDC)!;
@@ -208,7 +233,10 @@ test('the watcher releases a message once it is paid, and asks about the whiteli
   assert.equal(quote.amount, '50000');
   putOnChain({ note, amount: quote.amount });
   await watchPayments();
-  await watchPayments();   // the same transfer again must change nothing
+  assert.equal((await get(m.id))!.status, 'held', 'the postage alone is not enough: the service fee is missing');
+  payFee(m.id);
+  await watchPayments();
+  await watchPayments();   // the same transfers again must change nothing
   const after = (await get(m.id))!;
   assert.deepEqual([after.status, after.release_reason], ['released', 'paid']);
   assert.equal((await rows(pool, 'SELECT * FROM payments WHERE message_id = $1', [m.id])).length, 1);
@@ -221,6 +249,7 @@ test('wrong asset, receiver or note releases nothing; part payments add up', asy
   putOnChain({ note, amount: quote.amount, receiver: payer.addr.toString() });
   putOnChain({ note: `algomail:${crypto.randomUUID()}`, amount: quote.amount });
   putOnChain({ note, amount: 30_000 });
+  payFee(m.id);
   await watchPayments();
   assert.equal((await get(m.id))!.status, 'held');
   putOnChain({ note, amount: 20_000 });
@@ -236,7 +265,7 @@ test('the pay page hides blocked mail and refuses foreign tokens and transaction
   assert.equal((await call('GET', `/api/public/pay/${signId('whitelist', m.id)}`)).status, 404);
   const foreign = signedPayment({ accepts: [{ payTo: merchant, amount: '50000', asset: USDC }] });
   const blob = JSON.parse(Buffer.from(foreign.header, 'base64').toString()).payload.paymentGroup[0];
-  assert.equal((await call('POST', `/api/public/pay/${token}/submit`, { optionId: page.body.options[0].id, signed: blob })).status, 400);
+  assert.equal((await call('POST', `/api/public/pay/${token}/submit`, { optionId: page.body.options[0].id, signed: [blob] })).status, 400);
   const other = putOnChain({ note: 'algomail:other', amount: 50_000 });
   assert.equal((await call('POST', `/api/public/pay/${token}/check`, { txid: other })).body.outcome, 'unmatched');
 });
@@ -245,9 +274,80 @@ test('a payment that arrives shortly after expiry still delivers', async () => {
   await pool.query(`UPDATE messages SET expires_at = now() - interval '1 hour' WHERE id = $1`, [m.id]);
   await cleanup(pool);
   assert.equal((await get(m.id))!.status, 'expired');
+  payFee(m.id);
   putOnChain({ note, amount: quote.amount });
   await watchPayments();
   assert.equal((await get(m.id))!.status, 'released');
+});
+
+test('the service fee: a wrong receiver or another server\'s message counts for nothing, parts add up; fee first, then postage', async () => {
+  const { m, quote, note } = await heldWithQuote();
+  payFee(m.id, { receiver: merchant });
+  payFee(m.id, { amount: 99_999 });
+  payFee(crypto.randomUUID());
+  putOnChain({ note, amount: quote.amount });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'held');
+  const token = signId('pay', m.id);
+  let page = (await call('GET', `/api/public/pay/${token}`)).body;
+  assert.deepEqual([page.postagePaid, page.serviceFee.paid, page.serviceFee.address, page.serviceFee.note], [true, false, SERVICE_FEE.address, `algomail-fee:${m.id}`]);
+  // 99 999 + 1 adds up to the fee, pasted as a transaction id.
+  const rest = payFee(m.id, { amount: 1 });
+  assert.equal((await call('POST', `/api/public/pay/${token}/check`, { txid: rest })).body.outcome, 'released');
+  page = (await call('GET', `/api/public/pay/${token}`)).body;
+  assert.equal(page.status, 'released');
+  assert.equal(page.payments.filter((p: any) => p.display.endsWith('ALGO service fee')).length, 2, 'both parts of the fee are listed');
+
+  const second = await heldWithQuote();
+  payFee(second.m.id);
+  await watchPayments();
+  assert.equal((await get(second.m.id))!.status, 'held', 'the fee alone is not enough');
+  putOnChain({ note: second.note, amount: second.quote.amount });
+  await watchPayments();
+  assert.equal((await get(second.m.id))!.status, 'released');
+  assert.equal(SERVICE_FEE.address, 'SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM');
+  assert.ok(algosdk.isValidAddress(SERVICE_FEE.address));
+});
+test('Pera pays the postage and the service fee as one group with a 0.003 ALGO network fee', async () => {
+  const { m, quote } = await heldWithQuote();
+  const token = signId('pay', m.id);
+  const page = (await call('GET', `/api/public/pay/${token}`)).body;
+  const optionId = page.options.find((o: any) => o.assetId === USDC).id;
+  const built = await call('POST', `/api/public/pay/${token}/build`, { optionId, sender: payer.addr.toString() });
+  assert.equal(built.status, 200);
+  const txns = built.body.txns.map((t: string) => algosdk.decodeUnsignedTransaction(Buffer.from(t, 'base64')));
+  assert.equal(txns.length, 2);
+  const [postage, fee] = txns;
+  assert.deepEqual([postage.assetTransfer.receiver.toString(), postage.assetTransfer.amount, Buffer.from(postage.note).toString()],
+    [merchant, BigInt(quote.amount), `algomail:${m.id}`]);
+  assert.deepEqual([fee.payment.receiver.toString(), fee.payment.amount, Buffer.from(fee.note).toString()],
+    [SERVICE_FEE.address, 100_000n, `algomail-fee:${m.id}`]);
+  assert.deepEqual([postage.fee, fee.fee], [0n, 3000n], 'the whole network fee, 0.003 ALGO, is pooled on the fee transfer');
+  assert.ok(postage.group && Buffer.from(postage.group).equals(Buffer.from(fee.group)));
+  const signed = txns.map((t: algosdk.Transaction) => t.signTxn(payer.sk));
+  const b64 = signed.map((x: Uint8Array) => Buffer.from(x).toString('base64'));
+  // Leaving out the fee, or sending the two in another order, is refused before anything is broadcast.
+  assert.equal((await call('POST', `/api/public/pay/${token}/submit`, { optionId, signed: [b64[0]] })).status, 400);
+  assert.equal((await call('POST', `/api/public/pay/${token}/submit`, { optionId, signed: [b64[1], b64[0]] })).status, 400);
+  assert.equal(chain.sent.length, 0);
+  chain.confirmed.set(postage.txID(), signed[0]);
+  const paid = await call('POST', `/api/public/pay/${token}/submit`, { optionId, signed: b64 });
+  assert.deepEqual([paid.status, paid.body.outcome], [200, 'released']);
+  assert.equal(chain.sent.length, 1);
+  assert.equal(chain.sent[0]!.length, signed[0].length + signed[1].length, 'both transfers go out together');
+  assert.equal((await one(pool, 'SELECT count(*)::int AS n FROM service_fees WHERE message_id = $1', [m.id]))!.n, 1);
+  assert.equal((await call('POST', `/api/public/pay/${token}/build`, { optionId, sender: payer.addr.toString() })).status, 409);
+
+  // When the postage already arrived from another wallet, Pera pays only the fee, alone, at the normal network fee.
+  const other = await heldWithQuote();
+  putOnChain({ note: other.note, amount: other.quote.amount });
+  await watchPayments();
+  const otherToken = signId('pay', other.m.id);
+  const otherOption = (await call('GET', `/api/public/pay/${otherToken}`)).body.options.find((o: any) => o.assetId === USDC).id;
+  const only = (await call('POST', `/api/public/pay/${otherToken}/build`, { optionId: otherOption, sender: payer.addr.toString() })).body.txns;
+  assert.equal(only.length, 1);
+  const feeOnly = algosdk.decodeUnsignedTransaction(Buffer.from(only[0], 'base64'));
+  assert.deepEqual([feeOnly.payment!.receiver.toString(), feeOnly.group], [SERVICE_FEE.address, undefined]);
 });
 
 // ---- x402 ---------------------------------------------------------------------------------------------------
@@ -487,6 +587,7 @@ test('a user sets an own price and account; payments go straight there', async (
   putOnChain({ note: `algomail:${m.id}`, amount: '200000', receiver: merchant });
   await watchPayments();
   assert.equal((await get(m.id))!.status, 'held', 'paying the server instead of Pia does not count');
+  payFee(m.id);
   putOnChain({ note: `algomail:${m.id}`, amount: '200000', receiver: own });
   await watchPayments();
   assert.equal((await get(m.id))!.status, 'released');

@@ -26,7 +26,7 @@ export function Landing() {
         <Way title="Write from your own email">
           Send to anyone at {domain} as usual. If you are new, a reply brings you a payment link. Pay, and your original email is delivered. No need to send it again.
         </Way>
-        <Way title="Use the web form">Write the message here and pay with Pera or any other Algorand wallet. You can watch it being delivered.</Way>
+        <Way title="Use the web form">Write the message here and pay with Pera or any other Algorand wallet. You can watch it being delivered. Payments on Algorand add a {data?.serviceFee?.algo ?? '0.1'} ALGO service fee for the developer of AlgoMail.</Way>
         <Way title="Send from software">Agents call one HTTP endpoint, get a 402 with the price, pay with USDC on Algorand, and the email is accepted.</Way>
       </section>
     </div>

@@ -14,8 +14,9 @@ import { findRecipient, insertMessage } from '../messages.js';
 import { emailPriceUsd, formatAtomic, ownReceiver, priceOptions } from '../pricing.js';
 import { algorandCaip2, getSettings, NETWORKS } from '../settings.js';
 import { composeSubmission, handleX402Send, scoreSubmission, sendSchema } from '../x402.js';
-import { bookByTxid, bookTransfer, quotesFor } from '../payments.js';
-import { broadcast, buildPayment, decodeSigned, invoiceNote, sameNetwork } from '../algorand.js';
+import { bookByTxid, bookTransfer, postagePaid, quotesFor, serviceFeePaid, type Outcome } from '../payments.js';
+import { broadcast, buildPayments, decodeSigned, feeNote, invoiceNote, sameNetwork, type PaymentPart } from '../algorand.js';
+import { SERVICE_FEE, serviceFeeInfo } from '../service-fee.js';
 import { addWhitelist } from '../whitelist.js';
 import { log } from '../log.js';
 
@@ -26,7 +27,7 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
     const s = await getSettings(pool);
     const options = await priceOptions(pool, s, s.priceUsd);
     return {
-      domain: config.domain, siteName: config.siteName, priceUsd: s.priceUsd, holdDays: s.holdDays, network: s.algorandNetwork,
+      domain: config.domain, siteName: config.siteName, serviceFee: serviceFeeInfo(), priceUsd: s.priceUsd, holdDays: s.holdDays, network: s.algorandNetwork,
       options: options.map((o) => ({
         symbol: o.symbol, amount: formatAtomic(o.amount, o.decimals), network: o.network, assetId: o.assetId, x402: o.assetId !== '0',
       })),
@@ -74,7 +75,10 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
     const m = await payMessage(req);
     const s = await getSettings(pool);
     const payments = await rows(pool,
-      `SELECT txid, status, symbol, amount, decimals, network, created_at FROM payments WHERE message_id = $1 ORDER BY created_at`, [m.id]);
+      `SELECT txid, status, symbol, amount, decimals, network, created_at FROM payments WHERE message_id = $1
+       UNION ALL
+       SELECT txid, 'confirmed', 'ALGO service fee', amount, 6, network, created_at FROM service_fees WHERE message_id = $1
+       ORDER BY created_at`, [m.id]);
     const quotes = m.status === 'held' ? await quotesFor(pool, s, { id: m.id, price_usd: m.price_usd }) : [];
     const delivery = await one(pool, `SELECT status FROM outbox WHERE message_id = $1 AND kind = 'forward' ORDER BY created_at DESC LIMIT 1`, [m.id]);
     // 'blocked' and 'deleted' are the recipient's business; the sender only learns that it is not payable.
@@ -83,6 +87,8 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
       status, delivery: m.status !== 'released' ? null : !delivery ? 'delivered' : delivery.status === 'sent' ? 'delivered' : delivery.status,
       to: m.rcpt_addr, from: m.from_addr, subject: m.subject, receivedAt: m.received_at, expiresAt: m.expires_at,
       network: s.algorandNetwork, note: invoiceNote(m.id),
+      serviceFee: { ...serviceFeeInfo(), note: feeNote(m.id), paid: await serviceFeePaid(pool, m.id) },
+      postagePaid: await postagePaid(pool, m.id),
       options: quotes.map((q) => ({ id: q.id, symbol: q.symbol, assetId: q.asset_id, amount: q.amount, display: formatAtomic(q.amount, q.decimals), payTo: q.pay_to })),
       payments: payments.map((p) => ({
         txid: p.txid, status: p.status, display: `${formatAtomic(p.amount, p.decimals)} ${p.symbol}`, at: p.created_at,
@@ -94,16 +100,22 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
   const quoteFor = async (messageId: string, quoteId: string) =>
     must(await one(pool, 'SELECT * FROM quotes WHERE id = $1 AND message_id = $2', [quoteId, messageId]), 'That payment option is no longer offered');
 
-  /** An unsigned transaction for Pera. Building it here keeps node access and amounts out of the browser. */
+  /** What Pera still has to pay for a message: the postage in the chosen asset and the service fee, unless already paid. */
+  const partsDue = async (messageId: string, q: Record<string, any>): Promise<PaymentPart[]> => [
+    ...(await postagePaid(pool, messageId)) ? [] : [{ receiver: q.pay_to, assetId: q.asset_id, amount: BigInt(q.amount), note: invoiceNote(messageId) }],
+    ...(await serviceFeePaid(pool, messageId)) ? [] : [{ receiver: SERVICE_FEE.address, assetId: '0', amount: SERVICE_FEE.microAlgos, note: feeNote(messageId) }],
+  ];
+
+  /** Unsigned transactions for Pera. Building them here keeps node access and amounts out of the browser. */
   app.post('/api/public/pay/:token/build', limit(20, '1 minute'), async (req) => {
     const m = await payMessage(req);
     if (m.status !== 'held') throw new HttpError(409, 'This message is not waiting for a payment');
     const b = z.object({ optionId: z.uuid(), sender: z.string().refine((a) => algosdk.isValidAddress(a), 'is not an Algorand address') }).parse(req.body);
     const q = await quoteFor(m.id, b.optionId);
+    const parts = await partsDue(m.id, q);
+    if (!parts.length) throw new HttpError(409, 'This message is already paid for');
     try {
-      return await buildPayment(await getSettings(pool), {
-        sender: b.sender, receiver: q.pay_to, assetId: q.asset_id, amount: BigInt(q.amount), note: invoiceNote(m.id),
-      });
+      return await buildPayments(await getSettings(pool), b.sender, parts);
     } catch (err) {
       log.error({ err }, 'could not build a payment');
       throw new HttpError(502, 'The Algorand node did not answer. Try again in a moment');
@@ -112,29 +124,41 @@ export async function publicRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/public/pay/:token/submit', limit(10, '1 minute'), async (req) => {
     const m = await payMessage(req);
-    const b = z.object({ optionId: z.uuid(), signed: z.string().max(20_000) }).parse(req.body);
+    const b = z.object({ optionId: z.uuid(), signed: z.array(z.string().max(20_000)).min(1).max(2) }).parse(req.body);
     const q = await quoteFor(m.id, b.optionId);
     const s = await getSettings(pool);
-    const blob = Buffer.from(b.signed, 'base64');
-    let t;
-    try { t = decodeSigned(blob); } catch { throw new HttpError(400, 'The signed transaction cannot be read'); }
-    // Relay only the payment we asked for; this endpoint is no general-purpose broadcaster.
-    if (t.receiver !== q.pay_to || t.assetId !== q.asset_id || t.amount < BigInt(q.amount) || t.note !== invoiceNote(m.id)
-      || !sameNetwork(t.network, algorandCaip2(s))) {
-      throw new HttpError(400, 'The signed transaction is not the requested payment');
+    const blobs = b.signed.map((x) => Buffer.from(x, 'base64'));
+    let txns;
+    try { txns = blobs.map((x) => decodeSigned(x)); } catch { throw new HttpError(400, 'The signed transaction cannot be read'); }
+    // Relay only exactly what is still due, as built above; this endpoint is no general-purpose broadcaster.
+    const due = await partsDue(m.id, q);
+    const matches = (t: (typeof txns)[number], p: PaymentPart) =>
+      t.receiver === p.receiver && t.assetId === p.assetId && t.amount >= p.amount && t.note === p.note;
+    if (txns.length !== due.length || !due.every((p, i) => matches(txns[i]!, p))
+      || txns.some((t) => !sameNetwork(t.network, algorandCaip2(s)) || t.payer !== txns[0]!.payer)
+      || (txns.length > 1 && (!txns[0]!.group || txns.some((t) => t.group !== txns[0]!.group)))) {
+      throw new HttpError(400, 'The signed transactions are not the requested payment');
     }
     let round: number;
     try {
-      round = await broadcast(s, blob, t.txid);
+      round = await broadcast(s, blobs, txns[0]!.txid);
     } catch (err) {
       const text = String((err as Error).message);
-      req.log.warn({ txid: t.txid, text }, 'broadcast failed');
-      if (/overspend|underflow|below min|balance/i.test(text)) throw new HttpError(402, `Your account does not hold enough ${q.symbol}, including the network fee`);
+      req.log.warn({ txid: txns[0]!.txid, text }, 'broadcast failed');
+      if (/overspend|underflow|below min|balance/i.test(text)) {
+        throw new HttpError(402, `Your account does not hold enough ${q.symbol === 'ALGO' ? 'ALGO' : `${q.symbol} or ALGO`}, including the 0.1 ALGO service fee and the network fee`);
+      }
       if (/must optin|missing from/i.test(text)) throw new HttpError(402, `Your account has not opted in to ${q.symbol}`);
+      if (/group/i.test(text)) throw new HttpError(400, 'The wallet changed the transactions while signing, so the network refused them. Nothing was charged. Please pay from another wallet below');
       // It may still confirm. The watcher will book it, and the page keeps polling.
-      return { outcome: 'pending', txid: t.txid };
+      return { outcome: 'pending', txid: txns[0]!.txid };
     }
-    return { outcome: await bookTransfer(q.network, { ...t, round }, 'pay page'), txid: t.txid };
+    // The service fee first, so that booking the postage releases the message.
+    let outcome: Outcome = 'unmatched';
+    for (const t of [...txns].sort((x, y) => Number(y.receiver === SERVICE_FEE.address) - Number(x.receiver === SERVICE_FEE.address))) {
+      outcome = await bookTransfer(q.network, { ...t, round }, 'pay page');
+    }
+    return { outcome, txid: txns[0]!.txid };
   });
 
   app.post('/api/public/pay/:token/check', limit(10, '1 minute'), async (req) => {

@@ -11,7 +11,8 @@ import { forgetPera, isCancel, signWithPera } from '../lib/pera';
 interface Option { id: string; symbol: string; assetId: string; amount: string; display: string; payTo: string }
 interface PayInfo {
   status: 'held' | 'settling' | 'released' | 'expired' | 'unavailable'; delivery: string | null; to: string; from: string; subject: string;
-  receivedAt: string; expiresAt: string | null; network: string; note: string; options: Option[];
+  receivedAt: string; expiresAt: string | null; network: string; note: string; options: Option[]; postagePaid: boolean;
+  serviceFee: { address: string; algo: string; networkFeeAlgo: string; totalAlgo: string; note: string; paid: boolean };
   payments: { txid: string | null; status: string; display: string; at: string; url: string | null }[];
 }
 
@@ -77,8 +78,12 @@ function PayForm({ token, info, reload }: { token: string; info: PayInfo; reload
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const fee = info.serviceFee;
   // ARC-26. "xnote" is a note that the wallet must not let the payer change: it ties the payment to this email.
   const uri = `algorand://${option.payTo}?amount=${option.amount}${option.assetId === '0' ? '' : `&asset=${option.assetId}`}&xnote=${encodeURIComponent(info.note)}`;
+  const feeUri = `algorand://${fee.address}?amount=100000&xnote=${encodeURIComponent(fee.note)}`;
+  const peraLabel = info.postagePaid ? `Pay the ${fee.algo} ALGO service fee with Pera`
+    : fee.paid ? `Pay ${option.display} ${option.symbol} with Pera` : `Pay ${option.display} ${option.symbol} + ${fee.algo} ALGO with Pera`;
 
   const attempt = async (job: () => Promise<{ outcome: string }>) => {
     setBusy(true); setError(null); setNote(null);
@@ -86,6 +91,8 @@ function PayForm({ token, info, reload }: { token: string; info: PayInfo; reload
       const { outcome } = await job();
       if (outcome === 'pending') setNote('The payment was sent and is not confirmed yet. This page updates by itself. Please do not pay again.');
       if (outcome === 'partial') setNote('That payment arrived, but it does not cover the full price yet.');
+      if (outcome === 'fee-due') setNote(`Your postage arrived. The ${fee.algo} ALGO service fee is still missing: pay it below and the email is released.`);
+      if (outcome === 'postage-due') setNote('The service fee arrived. The postage is still due.');
       if (outcome === 'not-found') setError('That transaction is not visible yet. Check the id, or wait a moment and try again.');
       if (outcome === 'unmatched') setError('That transaction is not a payment for this email. The receiver, the asset and the note must all match.');
       reload();
@@ -99,7 +106,10 @@ function PayForm({ token, info, reload }: { token: string; info: PayInfo; reload
   return (
     <div className="grid gap-6">
       {info.network === 'testnet' && <Notice tone="warn">This server uses the Algorand TestNet. Pay with test tokens only.</Notice>}
-      <fieldset>
+      {(info.postagePaid || fee.paid) && <Notice tone="warn">{info.postagePaid
+        ? `The postage is paid. The ${fee.algo} ALGO service fee is still missing; the email is released as soon as it arrives.`
+        : 'The service fee is paid. The postage is still due.'}</Notice>}
+      {!info.postagePaid && <fieldset>
         <legend className="mb-2 text-sm font-semibold">Pay with</legend>
         <div className="flex flex-wrap gap-2">
           {info.options.map((o) => (
@@ -109,25 +119,35 @@ function PayForm({ token, info, reload }: { token: string; info: PayInfo; reload
             </label>
           ))}
         </div>
-      </fieldset>
+      </fieldset>}
+      <FeeSummary fee={fee} option={info.postagePaid ? null : option} />
       <div>
-        <Button kind="primary" busy={busy} onClick={() => void payWithPera()}>Pay {option.display} {option.symbol} with Pera</Button>
+        <Button kind="primary" busy={busy} onClick={() => void payWithPera()}>{peraLabel}</Button>
         <Button kind="quiet" small className="ml-2" onClick={() => void forgetPera().then(() => setNote('Pera is disconnected. The next payment asks which account to use.'))}>Use another account</Button>
       </div>
       {note && <Notice tone="warn">{note}</Notice>}
       <ErrorText error={error} />
       <details className="rounded-lg border border-line">
         <summary className="cursor-pointer px-4 py-3 font-semibold">Pay from another wallet</summary>
-        <div className="grid gap-5 border-t border-line p-4 sm:grid-cols-[auto_minmax(0,1fr)]">
+        <p className="border-t border-line px-4 pt-4 text-sm">From another wallet these are two separate transfers{info.postagePaid || fee.paid ? ', and one of them is already done' : ''}. Scan each code, or copy the details exactly. Without the note a payment cannot be matched to your email. The email is released by itself about 20 seconds after both have confirmed.</p>
+        {!info.postagePaid && <div className="grid gap-5 p-4 sm:grid-cols-[auto_minmax(0,1fr)]">
           <Qr value={uri} />
           <div className="grid content-start gap-3 text-sm">
-            <p>Scan the code, or copy these details exactly. Without the note the payment cannot be matched to your email.</p>
+            <p className="font-semibold">1. Postage, to the owner of this server</p>
             <Detail label="Amount" value={option.display} shown={`${option.display} ${option.symbol}${option.assetId === '0' ? '' : ` (asset ${option.assetId})`}`} />
             <Detail label="Receiver" value={option.payTo} />
             <Detail label="Note" value={info.note} />
-            <p className="text-soft">The email is released by itself about 20 seconds after the payment confirms.</p>
           </div>
-        </div>
+        </div>}
+        {!fee.paid && <div className="grid gap-5 border-t border-line p-4 sm:grid-cols-[auto_minmax(0,1fr)]">
+          <Qr value={feeUri} />
+          <div className="grid content-start gap-3 text-sm">
+            <p className="font-semibold">{info.postagePaid ? '' : '2. '}Service fee, to the developer of AlgoMail</p>
+            <Detail label="Amount" value={fee.algo} shown={`${fee.algo} ALGO`} />
+            <Detail label="Receiver" value={fee.address} />
+            <Detail label="Note" value={fee.note} />
+          </div>
+        </div>}
         <form className="flex flex-wrap items-end gap-2 border-t border-line p-4" onSubmit={(e) => {
           e.preventDefault();
           const txid = String(new FormData(e.currentTarget).get('txid')).trim();
@@ -137,8 +157,22 @@ function PayForm({ token, info, reload }: { token: string; info: PayInfo; reload
           <Button type="submit" busy={busy}>Check payment</Button>
         </form>
       </details>
-      <p className="text-sm text-soft">Unpaid email is deleted on {when(info.expiresAt)}. Payments go directly to the owner of this server and cannot be reversed by Algorand.</p>
+      <p className="text-sm text-soft">Unpaid email is deleted on {when(info.expiresAt)}. The postage goes directly to the owner of this server. The {fee.algo} ALGO service fee goes to the developer of the AlgoMail software ({fee.address.slice(0, 6)}…{fee.address.slice(-4)}), not to the owner of this server. Payments on Algorand are final and cannot be reversed.</p>
     </div>
+  );
+}
+/** What the payer is charged, in full, before they sign. */
+function FeeSummary({ fee, option }: { fee: PayInfo['serviceFee']; option: Option | null }) {
+  const rows: [string, string][] = [
+    ...(option ? [['Postage, to the owner of this server', `${option.display} ${option.symbol}`] as [string, string]] : []),
+    ...(fee.paid ? [] : [[`Service fee, to the developer of AlgoMail`, `${fee.algo} ALGO`] as [string, string]]),
+    ['Algorand network fee (with Pera)', `${option && !fee.paid ? fee.networkFeeAlgo : '0.001'} ALGO`],
+  ];
+  return (
+    <dl className="grid max-w-md grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 rounded-lg bg-sunk p-3 text-sm">
+      {rows.map(([k, v]) => <div key={k} className="contents"><dt className="text-soft">{k}</dt><dd className="text-right font-medium">{v}</dd></div>)}
+      <dd className="col-span-2 mt-1 text-xs text-soft">Rekeyed accounts pay 3× the network fee per transfer.</dd>
+    </dl>
   );
 }
 const Detail = ({ label, value, shown }: { label: string; value: string; shown?: string }) => (

@@ -90,6 +90,7 @@ The web form and the agent API always cost money, also for whitelisted addresses
 
 All under **Pricing**.
 
+- **Service fee:** on top of your price, every sender who pays on Algorand also pays 0.1 ALGO to the developer of AlgoMail, plus a network fee of 0.003 ALGO. It does not reduce what you receive. Mail is released only once the postage and the service fee have both arrived. Agents paying through x402 are not charged. See [Service fee](../README.md#service-fee).
 - **Algorand payment address:** where the money goes. The account must be opted in to every ASA you accept. Changing it asks for your password. Held mail whose sender was already shown the old address can still be paid there, so keep access to the old account for as long as mail is held (14 days by default).
 - **Price in USD:** for new mail. Held mail keeps the price its sender was told. The USD price is turned into USDC 1:1, and into ALGO at Coinbase's market rate, refreshed every 10 minutes. If there has been no fresh rate for 24 hours, ALGO is not offered until there is one.
 - **Charge more for large or suspicious email:** adds an amount per full MB, and multiplies the price from a chosen spam score on.
@@ -218,13 +219,15 @@ Open the message under All mail. *Payment link* says why:
 
 1. Wait a minute. Manual payments are looked for every 15 seconds.
 2. Look up the transaction on [Lora](https://lora.algokit.io/mainnet). It must have gone to your payment address, in an accepted asset, with at least the shown amount and the exact note `algomail:…`. A payment without the note cannot be matched automatically.
-3. The payer can paste the transaction id on the payment page, under *Already paid?*.
-4. If the payment is genuine but does not match, release the message by hand.
-5. `job: "watch"` errors in `logs mailer` mean that the Algorand indexer is unreachable. Set another one under System.
+3. Check the **service fee**: the payment page says *The postage is paid. The 0.1 ALGO service fee is still missing* when only the postage arrived (common when paying from another wallet). The sender pays the fee on the same page: 0.1 ALGO to `SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM` with the note `algomail-fee:…`.
+4. The payer can paste the transaction id on the payment page, under *Already paid?*.
+5. If the payment is genuine but does not match, release the message by hand.
+6. `job: "watch"` errors in `logs mailer` mean that the Algorand indexer is unreachable. Set another one under System.
 
 ### Pera reports an error
 
-- *Not enough …*: the wallet needs the amount, the network fee of 0.001 ALGO (0.003 ALGO for a rekeyed account, which may sign with a post-quantum key), and its minimum balance.
+- *Not enough …*: the wallet needs the postage, the 0.1 ALGO service fee, the network fee of 0.003 ALGO for the two transfers (0.006 ALGO for a rekeyed account, which may sign with a post-quantum key), and its minimum balance. Paying in USDC therefore still needs ALGO.
+- *The wallet changed the transactions while signing*: the network refused the group and nothing was charged. Pay from another wallet with the two QR codes.
 - *This account is rekeyed*: in Pera, also connect the account that holds the signing key. This needs Pera 8 or newer.
 - Nothing happens: *Use another account* starts a fresh connection.
 

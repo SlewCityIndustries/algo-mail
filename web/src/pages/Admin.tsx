@@ -323,6 +323,11 @@ export function Pricing() {
           <details><summary className="cursor-pointer text-sm font-semibold text-soft">Payment address on other chains</summary><div className="mt-3"><Input label="EVM address" name="payToEvm" defaultValue={s.payToEvm} spellCheck={false} autoComplete="off" placeholder="0x…" hint="For x402 payments by agents on chains such as Base. The human payment page offers Algorand only." /></div></details>
           <Button type="submit" kind="primary" busy={busy} className="justify-self-start">Save payment address</Button>
         </form>
+        <p className="mt-4 max-w-2xl rounded-lg bg-sunk p-3 text-sm">
+          <strong>Service fee.</strong> Senders who pay postage on Algorand also pay 0.1 ALGO to the developer of the AlgoMail software
+          (<span className="break-all">SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM</span>), with an Algorand network fee of 0.003 ALGO.
+          It comes on top of your price and does not reduce what you receive. Mail is released only once both have arrived. Payments by agents through x402 carry no service fee.
+        </p>
       </Card>
       <Card className="p-5">
         <h2 className="mb-4 font-bold">Price per email</h2>
