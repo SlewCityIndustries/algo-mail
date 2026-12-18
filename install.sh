@@ -27,8 +27,9 @@ Usage: sudo ./install.sh [command] [options]
                          Create the administrator <name>@your-domain and print a link to set the password.
   dns                    Print the DNS records to create.
   check                  Test DNS, certificates, web, mail ports and the way out to other mail servers.
+  certs                  Ask Let's Encrypt now for certificates still missing (after fixing DNS). Bundled proxy only.
   status                 Show the containers.
-  logs [service]         Follow the logs: api, mailer, postfix, dovecot, roundcube, web, caddy, db or certsync.
+  logs [service]         Follow the logs: api, mailer, postfix, dovecot, roundcube, web, proxy, certbot, db or certsync.
 
 Options for install and configure, to answer the questions ahead of time (for scripts):
   --domain example.com     Domain of the email addresses.
@@ -37,7 +38,7 @@ Options for install and configure, to answer the questions ahead of time (for sc
   --webmail-host NAME      Webmail host name. Default: webmail.<domain>
   --mx-host NAME           Mail server host name. Default: mx.<domain>
   --email you@example.com  Contact address for Let's Encrypt.
-  --own-proxy              Do not start the bundled Caddy proxy; you run your own reverse proxy.
+  --own-proxy              Do not start the bundled nginx proxy and certbot; you run your own reverse proxy.
   --yes                    Take the defaults for every question that was not answered by an option.
 USAGE
 }
@@ -77,6 +78,20 @@ ask() {
   printf -v "$var" '%s' "$answer"
 }
 
+# Installs from before the nginx proxy used Caddy: switch them over. certbot gets new certificates by itself.
+migrate_settings() {
+  [[ -f "$ENV_FILE" ]] || return 0
+  local profiles; profiles="$(setting COMPOSE_PROFILES)"
+  if [[ ",$profiles," == *,caddy,* ]]; then
+    profiles=",$profiles,"; profiles="${profiles//,caddy,/,proxy,}"; profiles="${profiles#,}"; profiles="${profiles%,}"
+    set_setting COMPOSE_PROFILES "$profiles"
+    ok "The bundled proxy is now nginx with certbot instead of Caddy (COMPOSE_PROFILES=$profiles)"
+  fi
+  if [[ "$(setting CERT_SOURCE)" == ./data/caddy && -z "$(setting CERT_FILE)" ]]; then
+    set_setting CERT_SOURCE ./data/letsencrypt
+  fi
+}
+
 configure() {
   [[ -f "$ENV_FILE" ]] || install -m 0600 "$ROOT/.env.example" "$ENV_FILE"
   local current domain
@@ -96,16 +111,16 @@ configure() {
   local profiles; profiles="$(setting COMPOSE_PROFILES)"
   [[ -z "${GIVEN[OWN_PROXY]:-}" ]] || profiles=""
   if [[ -z "${GIVEN[OWN_PROXY]:-}" && -z "${GIVEN[MAIL_DOMAIN]:-}" ]] && (( ! ASSUME_YES )) && [[ -r /dev/tty ]]; then
-    local yn; ask yn "Start the bundled web proxy on ports 80 and 443, with automatic HTTPS? (no: you run your own)" \
-      "$([[ "$profiles" == *caddy* ]] && echo yes || echo no)" '^(yes|no|y|n)$' "Answer yes or no."
-    [[ "$yn" == y* ]] && profiles=caddy || profiles=""
+    local yn; ask yn "Start the bundled nginx reverse proxy on ports 80 and 443, with Let's Encrypt certificates? (no: you run your own)" \
+      "$([[ "$profiles" == *proxy* ]] && echo yes || echo no)" '^(yes|no|y|n)$' "Answer yes or no."
+    [[ "$yn" == y* ]] && profiles=proxy || profiles=""
   fi
   set_setting COMPOSE_PROFILES "$profiles"
-  if [[ "$profiles" == *caddy* ]]; then
+  if [[ "$profiles" == *proxy* ]]; then
     current="$(setting ACME_EMAIL)"
     ask ACME_EMAIL "Your email address, for Let's Encrypt (not at $domain)" "$current" "$EMAIL_RE" "An email address."
     set_setting ACME_EMAIL "$ACME_EMAIL"
-    [[ -n "$(setting CERT_FILE)" ]] || set_setting CERT_SOURCE ./data/caddy
+    [[ -n "$(setting CERT_FILE)" ]] || set_setting CERT_SOURCE ./data/letsencrypt
   else
     cat <<TEXT
 
@@ -123,14 +138,14 @@ load_settings() {
   DOMAIN="$(setting MAIL_DOMAIN)"; WEB_HOST="$(setting WEB_HOST)"; MX_HOST="$(setting MX_HOST)"; WEBMAIL_HOST="$(setting WEBMAIL_HOST)"
   SELECTOR="$(setting DKIM_SELECTOR)"; LOCAL_PORT="$(setting LOCAL_HTTP_PORT)"; LOCAL_WEBMAIL_PORT="$(setting LOCAL_WEBMAIL_PORT)"
   RELAYHOST="$(setting RELAYHOST)"; SITE_NAME="$(setting SITE_NAME)"; SITE_NAME="${SITE_NAME:-AlgoMail}"
-  USE_CADDY=0; [[ "$(setting COMPOSE_PROFILES)" != *caddy* ]] || USE_CADDY=1
+  USE_PROXY=0; [[ "$(setting COMPOSE_PROFILES)" != *proxy* ]] || USE_PROXY=1
   local name
   for name in DOMAIN WEB_HOST WEBMAIL_HOST MX_HOST; do
     [[ "${!name}" =~ $HOST_RE ]] || die "$name in .env must be a plain lowercase name, not \"${!name}\". Run: sudo ./install.sh configure"
   done
   [[ "$DOMAIN" != example.com ]] || die "MAIL_DOMAIN is still example.com. Run: sudo ./install.sh configure"
   [[ "$SELECTOR" =~ ^[a-z0-9-]+$ ]] || die "DKIM_SELECTOR in .env may use a-z, 0-9 and dashes."
-  if (( USE_CADDY )); then
+  if (( USE_PROXY )); then
     [[ "$(setting ACME_EMAIL)" =~ $EMAIL_RE ]] || die "ACME_EMAIL in .env must be your email address. Run: sudo ./install.sh configure"
   elif [[ -z "$(setting CERT_FILE)" ]]; then
     printf '\033[33mNote:\033[0m without the bundled proxy, set CERT_SOURCE, CERT_FILE and KEY_FILE in .env, or the mail ports keep a self-signed certificate.\n'
@@ -150,7 +165,7 @@ check_ports() {
       [[ -z "$(ss -ltnH "sport = :$port")" ]] || die "Port $port is in use by another mail server. Debian often runs exim4 or postfix: sudo systemctl disable --now exim4 postfix"
     done
   fi
-  if (( USE_CADDY )) && [[ -z "$(compose ps -q caddy 2>/dev/null)" ]]; then
+  if (( USE_PROXY )) && [[ -z "$(compose ps -q proxy 2>/dev/null)" ]]; then
     for port in 80 443; do
       [[ -z "$(ss -ltnH "sport = :$port")" ]] || die "Port $port is in use, probably by another web server. Stop it, or run \"sudo ./install.sh configure\" and answer no to the bundled proxy."
     done
@@ -172,13 +187,13 @@ prepare_secrets() {
   [[ -s "$SECRETS/dkim.pem" ]] || { say "Creating the DKIM key"; openssl genrsa -out "$SECRETS/dkim.pem" 2048 2>/dev/null; }
   [[ -e "$SECRETS/relayhost_password" ]] || : >"$SECRETS/relayhost_password"
   chmod 0644 "$SECRETS"/*
-  # Caddy's certificates and keys.
-  install -d -m 0700 "$ROOT/data" "$ROOT/data/caddy"
+  # certbot's certificates and keys, read by the proxy and certsync.
+  install -d -m 0700 "$ROOT/data" "$ROOT/data/letsencrypt"
 }
 
 # Fingerprint of the files that containers read directly. A running container keeps seeing the old version of a
 # replaced file, and Compose does not notice such a change.
-mounted_files() { cat "$SECRETS"/* "$ROOT"/roundcube/* "$ROOT/certsync/certsync.sh" "$ROOT/postgres/roles.sh" "$ROOT/proxy/Caddyfile" | sha256sum; }
+mounted_files() { cat "$SECRETS"/* "$ROOT"/roundcube/* "$ROOT/certsync/certsync.sh" "$ROOT/postgres/roles.sh" "$ROOT/proxy/certbot.sh" | sha256sum; }
 
 start_stack() {
   local -a recreate=()
@@ -186,12 +201,12 @@ start_stack() {
   say "Building and starting the containers (the first build takes a few minutes)"
   compose build --pull
   compose pull -q roundcube certsync
-  (( ! USE_CADDY )) || compose pull -q caddy
+  (( ! USE_PROXY )) || compose pull -q certbot
   compose up -d "${recreate[@]}" --wait db && compose exec -T db sh /docker-entrypoint-initdb.d/10-roles.sh </dev/null || die "The database does not start: sudo ./install.sh logs db"
   compose up -d "${recreate[@]}" --remove-orphans --wait --wait-timeout 300 || { compose ps -a; compose logs --tail 30 >&2; die "Not every container became healthy; see above."; }
   mounted_files >"$SECRETS/.applied"
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
-    local port ports=(25 465 587 993); (( ! USE_CADDY )) || ports+=(80 443)
+    local port ports=(25 465 587 993); (( ! USE_PROXY )) || ports+=(80 443)
     for port in "${ports[@]}"; do ufw allow "$port/tcp" >/dev/null; done
     ok "Opened ports ${ports[*]} in ufw"
   fi
@@ -243,7 +258,7 @@ check_all() {
   local ip out; ip="$(public_ip)"
   say "Containers"
   local service state services=(db api mailer dovecot postfix roundcube web certsync)
-  (( ! USE_CADDY )) || services+=(caddy)
+  (( ! USE_PROXY )) || services+=(proxy certbot)
   for service in "${services[@]}"; do
     state="$(compose ps --format '{{.State}} {{.Health}}' "$service" 2>/dev/null)"
     case "$state" in "running healthy"|"running ") ok "$service" ;; *) bad "$service is ${state:-not running}: sudo ./install.sh logs $service" ;; esac
@@ -251,9 +266,9 @@ check_all() {
   say "On this server"
   curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:$LOCAL_PORT/api/health" && ok "The web app and API answer" || bad "The web app does not answer on port $LOCAL_PORT"
   # Through the bundled proxy on this server, or through your own proxy by its public address.
-  local -a via=(); (( ! USE_CADDY )) || via=(--resolve "$WEB_HOST:443:127.0.0.1" --resolve "$WEBMAIL_HOST:443:127.0.0.1")
+  local -a via=(); (( ! USE_PROXY )) || via=(--resolve "$WEB_HOST:443:127.0.0.1" --resolve "$WEBMAIL_HOST:443:127.0.0.1")
   curl -fsS --max-time 10 -o /dev/null "${via[@]}" "https://$WEB_HOST/api/health" 2>/dev/null &&
-    ok "https://$WEB_HOST works with a trusted certificate" || bad "https://$WEB_HOST does not work yet (DNS, or the certificate: sudo ./install.sh logs caddy)"
+    ok "https://$WEB_HOST works with a trusted certificate" || bad "https://$WEB_HOST does not work yet (DNS, or the certificate: sudo ./install.sh logs certbot; after fixing DNS: sudo ./install.sh certs)"
   out="$(curl -fsS --max-time 10 "${via[@]}" "https://$WEBMAIL_HOST/" 2>/dev/null || true)"
   grep -q 'id="rcmloginuser"' <<<"$out" && ok "https://$WEBMAIL_HOST shows the webmail sign-in" || bad "https://$WEBMAIL_HOST does not show the webmail"
   out="$(echo QUIT | timeout 15 openssl s_client -connect 127.0.0.1:25 -starttls smtp -servername "$MX_HOST" -verify_hostname "$MX_HOST" 2>/dev/null || true)"
@@ -290,7 +305,7 @@ finish() {
 
 Next:
   1. sudo ./install.sh create-admin yourname
-  2. Create the DNS records above, the MX record last.$( (( USE_CADDY )) && printf '\n     The certificates arrive by themselves a minute or two after the A records exist.')
+  2. Create the DNS records above, the MX record last.$( (( USE_PROXY )) && printf '\n     The certificates arrive by themselves a few minutes after the A records exist,\n     or at once after \"sudo ./install.sh certs\".')
   3. sudo ./install.sh check
   4. Sign in at https://$WEB_HOST/login and set your Algorand address under Pricing.
   5. Read and write mail at https://$WEBMAIL_HOST
@@ -314,7 +329,7 @@ parse_install_options() {
 main() {
   local command=install
   case "${1:-}" in
-    install|configure|dns|check|status|logs|create-admin) command="$1"; shift ;;
+    install|configure|dns|check|certs|status|logs|create-admin) command="$1"; shift ;;
     -h|--help|help) usage; return ;;
   esac
   [[ $EUID -eq 0 ]] || die "Run this with sudo: sudo $ROOT/install.sh $command"
@@ -322,11 +337,16 @@ main() {
     install|configure)
       parse_install_options "$@"
       check_server
+      migrate_settings
       # Ask on the first run, on "configure", or when options were given.
       if [[ "$command" == configure || ! -f "$ENV_FILE" || ${#GIVEN[@]} -gt 0 ]] || [[ "$(setting MAIL_DOMAIN)" == example.com ]]; then configure; fi
       load_settings; prepare_secrets; check_ports; start_stack; finish ;;
     dns) load_settings; print_dns ;;
     check) load_settings; check_all ;;
+    certs) load_settings; (( USE_PROXY )) || die "The bundled proxy is off; your own tool gets the certificates."
+      compose restart certbot
+      # certbot's answers for the three names, for up to two minutes.
+      timeout 120 docker compose --project-directory "$ROOT" logs -f --since 5s certbot || true ;;
     status) compose ps -a ;;
     logs) compose logs -f --tail 100 "$@" ;;
     create-admin) load_settings; compose exec -T api node dist/cli.js create-admin "$@" ;;

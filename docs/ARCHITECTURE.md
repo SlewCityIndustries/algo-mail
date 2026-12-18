@@ -11,11 +11,11 @@ OUTGOING   mail program ──:465/587──► postfix ──► mailer ──�
 
 READING    mail program ──:993──► dovecot ◄──:143── webmail
 
-WEB        browser ──► caddy (or your own proxy) ──► mail.      web (React) ──► api ──► database
-                                              └──► webmail.   roundcube
+WEB        browser ──► proxy (nginx, or your own) ──► mail.     web (React) ──► api ──► database
+                                                 └──► webmail.  roundcube
            api ──► x402 facilitator, Algorand node      mailer ──► Algorand indexer, Coinbase rate
 
-TLS        caddy (Let's Encrypt), or your own certificate ──► certsync ──► postfix and dovecot
+TLS        certbot (Let's Encrypt) ──► proxy, and ──► certsync ──► postfix and dovecot (or your own certificate)
 ```
 
 | Container | Job | Notable |
@@ -27,7 +27,8 @@ TLS        caddy (Let's Encrypt), or your own certificate ──► certsync ─
 | `api` | Web form, payment pages, portal, admin, x402 | No DKIM key, no access to Postfix |
 | `web` | Built web app, and the route to the API | |
 | `db` | Users, rules, payments, held mail and the send queue | No internet access |
-| `caddy` | Reverse proxy with HTTPS; gets and renews the Let's Encrypt certificates | Optional (profile `caddy`) |
+| `proxy` | nginx reverse proxy with HTTPS: the portal's name to `web`, the webmail's to `roundcube` | Optional (profile `proxy`) |
+| `certbot` | Gets and renews the Let's Encrypt certificates for all three names, over port 80 through `proxy` | Optional (profile `proxy`) |
 | `certsync` | Copies the mail server's certificate for Postfix and Dovecot | No network. They never see any other key |
 
 ## An email's way
@@ -97,5 +98,6 @@ Mail from agents and the web form is sent as `"Name via <SITE_NAME>" <send@examp
 | `postfix/entrypoint.sh`, `master.cf` | Postfix |
 | `dovecot/dovecot.conf` | Mailboxes and passwords |
 | `roundcube/config.php` | Webmail |
-| `proxy/Caddyfile` | The bundled reverse proxy |
+| `proxy/sites.conf.template`, `40-algomail.sh` | The bundled reverse proxy |
+| `proxy/certbot.sh` | Getting and renewing the certificates |
 | `postgres/roles.sh` | Database roles |

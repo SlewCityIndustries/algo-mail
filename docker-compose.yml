@@ -1,7 +1,8 @@
 # AlgoMail. Set up and started by ./install.sh, which asks for your domain and creates .env and secrets/ first.
 #
-# Web traffic arrives through the bundled Caddy proxy (profile "caddy", ports 80 and 443), which also gets the
-# Let's Encrypt certificates. Without that profile, put your own reverse proxy in front of the two local ports.
+# Web traffic arrives through the bundled nginx reverse proxy (profile "proxy", ports 80 and 443), which sends the
+# portal's name to the web app and the webmail's name to Roundcube. Its partner certbot gets and renews the Let's
+# Encrypt certificates. Without that profile, put your own reverse proxy in front of the two local ports.
 # The mail ports are published here: 25 for other mail servers, 465, 587 and 993 for mail programs.
 name: ${COMPOSE_PROJECT_NAME:-algomail}
 
@@ -149,7 +150,7 @@ services:
       WEBMAIL_HOST: ${WEBMAIL_HOST:?}
       SITE_NAME: ${SITE_NAME:-AlgoMail}
       # Addresses whose X-Forwarded-For header is believed: the bundled proxy, and your own proxy's way in.
-      WEBMAIL_TRUSTED_PROXIES: "caddy ${PROXY_SUBNET_PREFIX:-10.89.27}.1"
+      WEBMAIL_TRUSTED_PROXIES: "proxy ${PROXY_SUBNET_PREFIX:-10.89.27}.1"
     secrets: [roundcube_db_password, roundcube_des_key]
     volumes:
       - ./roundcube/config.php:/var/roundcube/config/algomail.php:ro
@@ -241,39 +242,69 @@ services:
     mem_limit: 128m
     pids_limit: 100
 
-  # The bundled reverse proxy: HTTPS for the portal and the webmail, and Let's Encrypt certificates for all three
-  # names, renewed by itself. Off when COMPOSE_PROFILES in .env does not contain "caddy".
-  caddy:
+  # The bundled reverse proxy (nginx): HTTPS for the portal (to portal:8080) and the webmail (to webmail:8000), and
+  # Let's Encrypt's challenges for certbot on port 80. Picks up new certificates by itself within a minute.
+  # Off when COMPOSE_PROFILES in .env does not contain "proxy".
+  proxy:
     <<: *hardened
-    image: caddy:2-alpine
-    profiles: [caddy]
+    build: ./proxy
+    image: algomail-proxy
+    profiles: [proxy]
     environment:
       WEB_HOST: ${WEB_HOST:?}
       WEBMAIL_HOST: ${WEBMAIL_HOST:?}
       MX_HOST: ${MX_HOST:?}
-      ACME_EMAIL: ${ACME_EMAIL:-}
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32}
     ports:
       - "${HTTP_BIND:-0.0.0.0}:80:80"
       - "${HTTP_BIND:-0.0.0.0}:443:443"
     volumes:
-      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - ${CERT_SOURCE:-./data/caddy}:/data
-      - caddy-config:/config
-    tmpfs: ["/tmp:size=16m,noexec,nosuid"]
+      - ./data/letsencrypt:/etc/letsencrypt:ro
+      - acme-challenge:/var/www/acme:ro
+    tmpfs:
+      - /run:size=8m
+      - /var/cache/nginx:size=128m
+      - /tmp:size=16m,noexec,nosuid
     networks: [proxy]
-    cap_add: [NET_BIND_SERVICE]
+    # nginx starts as root to open ports 80 and 443 and read the keys, then runs its workers as the user nginx.
+    cap_add: [CHOWN, NET_BIND_SERVICE, SETGID, SETUID]
     depends_on:
       web: { condition: service_healthy }
+      roundcube: { condition: service_healthy }
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
       interval: 30s
       timeout: 5s
-    mem_limit: 256m
+      start_period: 10s
+    mem_limit: 128m
     pids_limit: 100
 
+  # Gets the Let's Encrypt certificates for all three names over HTTP through the proxy, and renews them.
+  certbot:
+    <<: *hardened
+    image: certbot/certbot:latest
+    profiles: [proxy]
+    entrypoint: ["/bin/sh", "/certbot.sh"]
+    environment:
+      WEB_HOST: ${WEB_HOST:?}
+      WEBMAIL_HOST: ${WEBMAIL_HOST:?}
+      MX_HOST: ${MX_HOST:?}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./proxy/certbot.sh:/certbot.sh:ro
+      - ./data/letsencrypt:/etc/letsencrypt
+      - acme-challenge:/var/www/acme
+    tmpfs: ["/var/lib/letsencrypt", "/var/log/letsencrypt", "/tmp:size=16m,noexec,nosuid"]
+    networks: [proxy]
+    cap_add: [CHOWN, FOWNER]
+    depends_on:
+      proxy: { condition: service_healthy }
+    mem_limit: 256m
+    pids_limit: 50
+
   # Copies only the mail server's certificate (for MX_HOST) into a volume of its own, so the mail servers never see
-  # any other key. Reads it from Caddy's data folder, or from CERT_SOURCE when you bring your own. Has no network.
+  # any other key. Reads it from certbot's folder (data/letsencrypt), or from CERT_SOURCE when you bring your own.
+  # Has no network.
   certsync:
     <<: *hardened
     image: alpine:3
@@ -285,7 +316,7 @@ services:
     network_mode: none
     volumes:
       - ./certsync/certsync.sh:/certsync.sh:ro
-      - ${CERT_SOURCE:-./data/caddy}:/src:ro
+      - ${CERT_SOURCE:-./data/letsencrypt}:/src:ro
       - mail-certs:/certs
     mem_limit: 32m
     pids_limit: 20
@@ -309,7 +340,7 @@ volumes:
   mailboxes:
   postfix-queue:
   mail-certs:
-  caddy-config:
+  acme-challenge:
 
 # Plain files in ./secrets, a folder only root can enter. Created by install.sh.
 secrets:

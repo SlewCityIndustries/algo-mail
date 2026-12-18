@@ -3,8 +3,8 @@
 # Licensed under the MIT License. See LICENSE file in the project root.
 #
 # Keeps /certs equal to the current certificate of $CERT_NAME (the MX host), found in /src.
-# /src is Caddy's data folder, or the folder named by CERT_SOURCE (for example /etc/letsencrypt) with
-# CERT_FILE and KEY_FILE as paths inside it.
+# /src is a Let's Encrypt folder: the bundled certbot's data/letsencrypt, or the one named by CERT_SOURCE (for example
+# /etc/letsencrypt). The certificate is live/<host>/ in it, unless CERT_FILE and KEY_FILE give other paths inside it.
 set -u
 umask 077
 trap 'exit 0' TERM INT
@@ -12,9 +12,7 @@ find_files() {
   if [ -n "${CERT_FILE:-}" ]; then
     chain="/src/$CERT_FILE"; key="/src/${KEY_FILE:-}"
   else
-    # Caddy keeps <host>/<host>.crt (the full chain) and <host>.key under certificates/<issuer>/.
-    chain="$(find /src/caddy/certificates -type f -path "*/$CERT_NAME/$CERT_NAME.crt" 2>/dev/null | head -1)"
-    key="${chain%.crt}.key"
+    chain="/src/live/$CERT_NAME/fullchain.pem"; key="/src/live/$CERT_NAME/privkey.pem"
   fi
 }
 warned=""

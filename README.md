@@ -29,7 +29,7 @@ With the domain `example.com` and the default names:
 | `https://mail.example.com` | Held mail, whitelist, payments, administration, the public web form |
 | `mx.example.com` | Other mail servers, phones and mail programs |
 
-Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a Node.js API and mailer, a React web app, and (optionally) Caddy as the HTTPS reverse proxy with automatic Let's Encrypt certificates.
+Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a Node.js API and mailer, a React web app, and an nginx reverse proxy that sends each name to the right container, with certbot getting and renewing the Let's Encrypt certificates (both optional, if you already run a proxy).
 
 - [Administration guide](docs/ADMIN.md): users, whitelists, prices, backups, updates, troubleshooting
 - [Architecture](docs/ARCHITECTURE.md): how the parts work together, and the agent API
@@ -52,7 +52,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
    cd algo-mail
    ```
 
-2. Run the installer. It asks for your domain, the name of your service, the three host names (defaults `mail.`, `webmail.` and `mx.` of your domain), whether to use the bundled HTTPS proxy, and an email address for Let's Encrypt:
+2. Run the installer. It asks for your domain, the name of your service, the three host names (defaults `mail.`, `webmail.` and `mx.` of your domain), whether to use the bundled nginx reverse proxy (with Let's Encrypt certificates from certbot), and an email address for Let's Encrypt:
 
    ```bash
    sudo ./install.sh
@@ -87,7 +87,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
    | TXT | `_dmarc` | `v=DMARC1; p=none; rua=mailto:dmarc@example.com` |
    | TXT | `mail1._domainkey` | printed by the installer |
 
-   - With the bundled proxy, Caddy gets the certificates for all three names by itself a minute or two after the A records exist. Postfix and Dovecot use a temporary self-signed one until then.
+   - With the bundled proxy, certbot gets the certificates for all three names by itself a few minutes after the A records exist (`sudo ./install.sh certs` tries at once). nginx, Postfix and Dovecot use temporary self-signed ones until then.
    - **`mx` must point straight at the server.** If you use Cloudflare, set it to *DNS only*: web proxies do not carry email, and mail programs connect to this name too.
    - **SPF:** keep a single SPF record. If other services also send mail for your domain, merge `mx` into the existing record.
    - **No AAAA record for `mx`:** Postfix is set to IPv4, where sender reputation is simpler.
@@ -114,15 +114,15 @@ If ports 80 and 443 already belong to a web server on this machine, answer *no* 
 
   ```
   CERT_SOURCE=/etc/letsencrypt
-  CERT_FILE=live/mx.example.com/fullchain.pem
-  KEY_FILE=live/mx.example.com/privkey.pem
   ```
+
+  If the certificate is not under `live/mx.example.com/` there, also set `CERT_FILE` and `KEY_FILE` to its paths inside `CERT_SOURCE`.
 
   `certsync` copies only this certificate into the mail containers once a minute, so renewals are picked up by themselves. Run `sudo ./install.sh` after changing `.env`.
 
 ## Cloudflare and agents
 
-You do not need Cloudflare. If you put `mail.` and `webmail.` behind Cloudflare's proxy (orange cloud) anyway, create them *DNS only* first so the bundled proxy can get its certificates, then switch them to *Proxied* with SSL mode **Full (strict)**, and list [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) in `TRUSTED_PROXIES` in `.env` so the real visitor addresses reach the rate limits.
+You do not need Cloudflare. If you put `mail.` and `webmail.` behind Cloudflare's proxy (orange cloud) anyway, create them *DNS only* first so certbot can get the certificates, then switch them to *Proxied* with SSL mode **Full (strict)**, and list [Cloudflare's IP ranges](https://www.cloudflare.com/ips/) in `TRUSTED_PROXIES` in `.env` so the real visitor addresses reach the rate limits.
 
 Agents call `https://mail.example.com/api/x402/send`. Cloudflare's bot protection can answer them with a challenge page that they cannot solve. In Cloudflare, open **Security, WAF, Custom rules** and add a *Skip* rule for `http.host eq "mail.example.com" and starts_with(http.request.uri.path, "/api/x402/")`. Bot Fight Mode on the free plan ignores such rules, so switch it off if agents get blocked. Leave Rocket Loader off for this host: it adds scripts that the site's security policy blocks.
 
@@ -134,6 +134,7 @@ Agents call `https://mail.example.com/api/x402/send`. Cloudflare's bot protectio
 | `sudo ./install.sh configure` | Asks the setup questions again, then installs |
 | `sudo ./install.sh check` | Tests containers, certificates, ports and DNS |
 | `sudo ./install.sh dns` | Prints the DNS records |
+| `sudo ./install.sh certs` | Asks Let's Encrypt now for missing certificates (bundled proxy) |
 | `sudo ./install.sh status` / `logs [service]` | Shows the containers / follows the logs |
 | `sudo ./install.sh create-admin <name>` | Creates an administrator, or a new password link for one |
 | `sudo scripts/backup.sh` / `scripts/restore.sh <file>` | Backs up / restores |

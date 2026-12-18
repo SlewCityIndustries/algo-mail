@@ -141,7 +141,7 @@ sudo scripts/restore.sh backups/algomail-2026-12-17-031500.tar
 
 Restore on a new server: install Docker, copy this folder, run `restore.sh`, then `install.sh`, then point the A records and the reverse DNS to the new address. Other mail servers keep trying for days, so mail sent in between is not lost.
 
-Not in the backup: mail that Postfix was passing on at that moment (usually none), and the certificates, which Caddy gets again by itself (in `data/caddy`, which you may back up as well). Payments made after the backup are looked for again only about an hour back from the saved position, so after restoring an old backup check your wallet for payments whose mail is still held, and release that mail by hand.
+Not in the backup: mail that Postfix was passing on at that moment (usually none), and the certificates, which certbot gets again by itself (in `data/letsencrypt`, which you may back up as well). Payments made after the backup are looked for again only about an hour back from the saved position, so after restoring an old backup check your wallet for payments whose mail is still held, and release that mail by hand.
 
 Test a restore now and then. A backup nobody has restored is only a hope.
 
@@ -250,6 +250,6 @@ Some forwarded mail shows "*Name (address) via AlgoMail*" as its sender. That is
 
 ### The certificate was not renewed
 
-With the bundled proxy, Caddy renews all three certificates about a month before they expire, and Postfix and Dovecot take over the new one within about six minutes. See `sudo ./install.sh logs caddy` and `sudo ./install.sh logs certsync`. Caddy needs port 80 or 443 reachable from the internet for each name, including `mx.`.
+With the bundled proxy, certbot checks twice a day and renews each certificate 30 days before it expires; nginx, Postfix and Dovecot take over the new one within a few minutes. See `sudo ./install.sh logs certbot`, `sudo ./install.sh logs proxy` and `sudo ./install.sh logs certsync`. certbot needs port 80 reachable from the internet for each name, including `mx.`. After fixing DNS or a firewall, `sudo ./install.sh certs` tries again at once.
 
 With your own proxy, your own tool renews the certificate; certsync copies it from `CERT_SOURCE` once a minute.
