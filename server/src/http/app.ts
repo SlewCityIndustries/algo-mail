@@ -12,6 +12,7 @@ import { publicRoutes } from './public.js';
 import { authRoutes } from './auth.js';
 import { userRoutes } from './user.js';
 import { adminRoutes } from './admin.js';
+import { pushRoutes } from './push.js';
 
 export class HttpError extends Error {
   constructor(readonly statusCode: number, message: string) { super(message); }
@@ -101,5 +102,6 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(authRoutes);
   await app.register(userRoutes);
   await app.register(adminRoutes);
+  await app.register(pushRoutes);
   return app;
 }

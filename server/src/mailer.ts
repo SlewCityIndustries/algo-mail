@@ -11,11 +11,13 @@ import { cleanup } from './messages.js';
 import { reconcileX402, watchPayments } from './payments.js';
 import { refreshRates } from './pricing.js';
 import { recheckUserReceivers } from './receivers.js';
+import { recordPushAvailability } from './push.js';
 
 /** The mail process: receives from Postfix, sends through it, fills the mailboxes, and watches for payments. */
 const dkim = { key: loadDkimKey() };
 await waitForDb();
 await migrate();
+await recordPushAvailability();
 
 const smtp = createSmtpServer(dkim);
 smtp.on('error', (err) => log.error({ err }, 'SMTP listener error'));

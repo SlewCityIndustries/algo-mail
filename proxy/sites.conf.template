@@ -70,6 +70,12 @@ server {
         root /var/www/acme;
         default_type text/plain;
     }
+    # The mobile app checks these two files on the webmail's name too; the portal has them.
+    location ~ ^/\.well-known/(apple-app-site-association|assetlinks\.json)$ {
+        set $portal http://portal:8080;
+        proxy_pass $portal;
+        include /etc/nginx/algomail/proxy_params.conf;
+    }
     location / {
         set $webmail http://webmail:8000;
         proxy_pass $webmail;

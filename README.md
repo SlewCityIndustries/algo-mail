@@ -34,6 +34,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
 - [Administration guide](docs/ADMIN.md): users, whitelists, prices, backups, updates, troubleshooting
 - [Architecture](docs/ARCHITECTURE.md): how the parts work together, and the agent API
 - [Security notes](docs/SECURITY.md)
+- [Mobile app](docs/MOBILE.md): push notifications and links that open the app
 
 ## What you need
 

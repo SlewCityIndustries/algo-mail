@@ -11,6 +11,7 @@ import { quotesFor } from './payments.js';
 import { notifySender } from './sending.js';
 import { getSettings } from './settings.js';
 import { log } from './log.js';
+import { notifyNewMail } from './push.js';
 
 const postfix = createTransport({
   host: config.postfix.host, port: config.postfix.port, secure: false, ignoreTLS: true, name: 'mailer',
@@ -92,6 +93,8 @@ export async function runOutbox(dkim: Dkim): Promise<number> {
       await (job.kind === 'mailbox' ? dovecot : postfix).sendMail({ envelope: { from: mail.envFrom, to: [job.rcpt] }, raw: mail.raw });
       await pool.query(`UPDATE outbox SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1`, [job.id]);
       log.info({ job: job.id, kind: job.kind, message: job.message_id }, 'handed over');
+      // Not awaited: a slow push service must not hold up the queue.
+      if (job.kind === 'mailbox' && job.message_id) void notifyNewMail(job.message_id);
     } catch (err) {
       const code = (err as { responseCode?: number }).responseCode ?? 0;
       // Our own mailbox server comes back sooner or later, so never give up on it.

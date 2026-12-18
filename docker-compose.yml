@@ -83,7 +83,14 @@ services:
     environment:
       <<: *app-env
       DKIM_PRIVATE_KEY_FILE: /run/secrets/dkim_key
-    secrets: [db_password, app_secret, dkim_key]
+      # Push notifications to the mobile app; off while the key files are empty.
+      PUSH_FCM_KEY_FILE: /run/secrets/push_fcm_key
+      PUSH_APNS_KEY_FILE: /run/secrets/push_apns_key
+      APNS_KEY_ID: ${APNS_KEY_ID:-}
+      APNS_TEAM_ID: ${APNS_TEAM_ID:-}
+      APNS_TOPIC: ${APNS_TOPIC:-}
+      PUSH_PREVIEW: ${PUSH_PREVIEW:-full}
+    secrets: [db_password, app_secret, dkim_key, push_fcm_key, push_apns_key]
     networks:
       backend:
       egress:
@@ -227,6 +234,10 @@ services:
     <<: *hardened
     build: ./web
     image: algomail-web
+    environment:
+      APP_IOS_APP_IDS: ${APP_IOS_APP_IDS:-}
+      APP_ANDROID_PACKAGE: ${APP_ANDROID_PACKAGE:-}
+      APP_ANDROID_SHA256: ${APP_ANDROID_SHA256:-}
     networks:
       backend:
       proxy: { aliases: [portal] }
@@ -352,3 +363,5 @@ secrets:
   app_secret: { file: ./secrets/app_secret }
   dkim_key: { file: ./secrets/dkim.pem }
   relayhost_password: { file: ./secrets/relayhost_password }
+  push_fcm_key: { file: ./secrets/push_fcm.json }
+  push_apns_key: { file: ./secrets/push_apns.p8 }

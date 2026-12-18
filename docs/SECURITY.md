@@ -59,3 +59,5 @@ Mail is stored unencrypted, like on most mail servers: mailboxes as files, held 
 - Keep backups encrypted and off the server, and test a restore.
 - Look through the audit log for sign-ins and `settings.changed` entries you do not recognise.
 - Keep only a small balance in the receiving account and move the rest to cold storage.
+
+**Mobile app.** Push notifications (optional, [docs/MOBILE.md](MOBILE.md)) pass through Google's or Apple's servers and by default carry the sender and subject of new mail; set `PUSH_PREVIEW=sender` or `none` to keep them out. Only the mailer holds the push keys. The app registers a phone through the portal session, like any other portal request.

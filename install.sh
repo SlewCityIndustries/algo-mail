@@ -186,6 +186,9 @@ prepare_secrets() {
   done
   [[ -s "$SECRETS/dkim.pem" ]] || { say "Creating the DKIM key"; openssl genrsa -out "$SECRETS/dkim.pem" 2048 2>/dev/null; }
   [[ -e "$SECRETS/relayhost_password" ]] || : >"$SECRETS/relayhost_password"
+  # Keys for push notifications to the mobile app (docs/MOBILE.md). Empty: no notifications.
+  local f
+  for f in push_fcm.json push_apns.p8; do [[ -e "$SECRETS/$f" ]] || : >"$SECRETS/$f"; done
   chmod 0644 "$SECRETS"/*
   # certbot's certificates and keys, read by the proxy and certsync.
   install -d -m 0700 "$ROOT/data" "$ROOT/data/letsencrypt"
