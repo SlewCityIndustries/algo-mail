@@ -1,0 +1,6 @@
+User-agent: *
+Disallow: /pay/
+Disallow: /w/
+Disallow: /setup/
+Disallow: /admin
+Disallow: /mail

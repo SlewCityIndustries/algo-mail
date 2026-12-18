@@ -1,0 +1,49 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/schibsted-grotesk';
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme inline {
+  --font-sans: 'Schibsted Grotesk Variable', ui-sans-serif, system-ui, sans-serif;
+  --color-page: var(--page);
+  --color-card: var(--card);
+  --color-sunk: var(--sunk);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-soft: var(--soft);
+  --color-post: var(--post);
+  --color-post-ink: var(--post-ink);
+  --color-due: var(--due);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+}
+:root {
+  color-scheme: light;
+  --page: #f3f5f8; --card: #ffffff; --sunk: #e9edf3; --line: #d5dbe5;
+  --ink: #151c2c; --soft: #566177; --post: #1d3fbb; --post-ink: #ffffff;
+  --due: #c2332a; --ok: #17704a; --warn: #8a5a00;
+}
+.dark {
+  color-scheme: dark;
+  --page: #10141d; --card: #181e2a; --sunk: #222a39; --line: #313b4e;
+  --ink: #e8ecf4; --soft: #9ba7bd; --post: #8fa8ff; --post-ink: #0e1530;
+  --due: #ff8a80; --ok: #6fd3a3; --warn: #f0bf62;
+}
+@layer base {
+  body { @apply bg-page text-ink font-sans antialiased; }
+  h1, h2, h3 { text-wrap: balance; }
+  /* Grid children may shrink below their content, so a wide table scrolls in its box instead of widening the page. */
+  .grid > * { min-width: 0; }
+  button, [role='button'], select { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--post); outline-offset: 2px; }
+  ::selection { background: color-mix(in srgb, var(--post) 25%, transparent); }
+  dialog { margin: auto; }
+  dialog::backdrop { background: rgb(8 12 22 / 0.55); }
+}
+/* The airmail edge: marks mail that is on its way or waiting for postage. */
+@utility airmail {
+  background-image: repeating-linear-gradient(-45deg, var(--due) 0 12px, transparent 12px 22px, var(--post) 22px 34px, transparent 34px 44px);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .stamp-in { animation: stamp 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.2) both; }
+  @keyframes stamp { from { opacity: 0; transform: rotate(-9deg) scale(1.5); } }
+}

@@ -1,0 +1,8 @@
+.env
+secrets*/
+.env.before-*
+backups/
+data/
+node_modules/
+dist/
+build-test/

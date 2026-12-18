@@ -1,0 +1,40 @@
+# Copyright (c) 2026 SlewCityIndustries
+# Licensed under the MIT License. See LICENSE file in the project root.
+#
+# The bundled reverse proxy. Every value in {$...} comes from .env through docker-compose.yml.
+# Caddy gets and renews the Let's Encrypt certificates itself, over port 80 (HTTP-01) or 443 (TLS-ALPN).
+{
+	email {$ACME_EMAIL}
+	servers {
+		# Proxies in front of this one (such as Cloudflare) whose X-Forwarded-For is believed. Everyone else's is replaced.
+		trusted_proxies static {$TRUSTED_PROXIES}
+	}
+}
+
+# Portal: held mail, whitelist, payments, administration, the public web form and the agent API.
+{$WEB_HOST} {
+	request_body {
+		max_size 2MB
+	}
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy portal:8080
+}
+
+# The webmail has a name of its own, so a hole in it would not reach the portal and its admin pages.
+{$WEBMAIL_HOST} {
+	request_body {
+		max_size 20MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		Referrer-Policy no-referrer
+		X-Content-Type-Options nosniff
+	}
+	reverse_proxy webmail:8000
+}
+
+# The mail server's name. Nothing to see on the web: this block exists so Caddy keeps a certificate for it,
+# which Postfix and Dovecot use (certsync copies it).
+{$MX_HOST} {
+	respond "This is a mail server." 200
+}

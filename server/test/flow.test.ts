@@ -1,0 +1,589 @@
+import { keys } from './env.js';
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { FastifyInstance } from 'fastify';
+import type { SMTPServer } from 'smtp-server';
+import algosdk from 'algosdk';
+import { createTransport } from 'nodemailer';
+import { dkimSign } from 'mailauth';
+import { encodePaymentSignatureHeader, decodePaymentRequiredHeader } from '@x402/core/http';
+import { migrate, one, pool, rows, tx } from '../src/db.js';
+import { buildApp } from '../src/http/app.js';
+import { createSmtpServer, createSubmitServer } from '../src/smtp-in.js';
+import { decide } from '../src/policy.js';
+import { bounceAddress, signId } from '../src/crypto.js';
+import { addWhitelist } from '../src/whitelist.js';
+import { createInvite, ensureRoleAliases } from '../src/accounts.js';
+import { saveSettings, settingsSchema, NETWORKS } from '../src/settings.js';
+import { quotesFor, reconcileX402, watchPayments } from '../src/payments.js';
+import { getSettings } from '../src/settings.js';
+import { cleanup } from '../src/messages.js';
+import { buildForward, checkAuth } from '../src/mime.js';
+
+const NET = NETWORKS.testnet.caip2;
+const USDC = '10458941';
+const merchant = algosdk.generateAccount().addr.toString();
+const payer = algosdk.generateAccount();
+const ours = keys();
+const theirs = keys();
+
+// ---- Fake world: DNS, Algorand indexer and x402 facilitator -------------------------------------------------
+const zone: Record<string, string[]> = {
+  'TXT friend.test': ['v=spf1 ip4:192.0.2.10 -all'],
+  'TXT s1._domainkey.friend.test': [theirs.dns],
+  'TXT _dmarc.friend.test': ['v=DMARC1; p=reject'],
+  'TXT spfonly.test': ['v=spf1 ip4:192.0.2.20 -all'],
+  'TXT _dmarc.spfonly.test': ['v=DMARC1; p=reject'],
+};
+const resolver = async (name: string, type: string) => {
+  const found = zone[`${type} ${name}`];
+  if (!found) throw Object.assign(new Error('not found'), { code: 'ENOTFOUND' });
+  return found.map((t) => [t]);
+};
+const chain = { round: 5000, txs: new Map<string, any>(), accounts: new Map<string, { amount: number; assets: string[] }>() };
+const fac = { verify: { isValid: true } as any, settle: null as null | ((txid: string) => { status: number; body: any } | 'hang'), settles: 0 };
+let world: Server;
+function startWorld(): Promise<number> {
+  world = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const url = new URL(req.url!, 'http://x');
+      const send = (status: number, data: object) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(data)); };
+      if (url.pathname === '/supported') return send(200, { kinds: [{ x402Version: 2, scheme: 'exact', network: NET, extra: { feePayer: merchant } }], extensions: [], signers: {} });
+      if (url.pathname === '/verify') return send(200, fac.verify);
+      if (url.pathname === '/settle') {
+        fac.settles++;
+        const p = JSON.parse(body).paymentPayload.payload;
+        const signed = algosdk.decodeSignedTransaction(Buffer.from(p.paymentGroup[p.paymentIndex], 'base64'));
+        const r = fac.settle?.(signed.txn.txID()) ?? { status: 200, body: { success: true, transaction: signed.txn.txID(), network: NET, payer: payer.addr.toString() } };
+        return r === 'hang' ? res.destroy() : send(r.status, r.body);
+      }
+      if (url.pathname === '/health') return send(200, { round: chain.round });
+      const byId = /^\/v2\/transactions\/(\w+)$/.exec(url.pathname);
+      if (byId) { const t = chain.txs.get(byId[1]!); return t ? send(200, { 'current-round': chain.round, transaction: t }) : send(404, {}); }
+      const account = /^\/v2\/accounts\/(\w+)$/.exec(url.pathname);
+      if (account) {
+        const a = chain.accounts.get(account[1]!) ?? { amount: 0, assets: [] };
+        return send(200, { address: account[1], amount: a.amount, 'amount-without-pending-rewards': a.amount, 'min-balance': 100000, 'pending-rewards': 0, rewards: 0,
+          round: chain.round, status: 'Offline', 'total-apps-opted-in': 0, 'total-assets-opted-in': a.assets.length, 'total-created-apps': 0, 'total-created-assets': 0,
+          assets: a.assets.map((id) => ({ 'asset-id': Number(id), amount: 0, 'is-frozen': false })) });
+      }
+      if (/^\/v2\/accounts\/\w+\/transactions$/.test(url.pathname)) return send(200, { 'current-round': chain.round, transactions: [...chain.txs.values()] });
+      send(404, {});
+    });
+  });
+  return new Promise((ok) => world.listen(0, '127.0.0.1', () => ok((world.address() as AddressInfo).port)));
+}
+let serial = 0;
+function putOnChain(p: { note: string; amount: number | string; asset?: string; receiver?: string; id?: string }): string {
+  const id = p.id ?? `TX${String(++serial).replace(/\d/g, (d) => 'ABCDEFGHIJ'[Number(d)]!).padStart(50, 'Z')}`;
+  const asset = p.asset ?? USDC;
+  const transfer = { receiver: p.receiver ?? merchant, amount: Number(p.amount), ...(asset === '0' ? {} : { 'asset-id': Number(asset) }) };
+  chain.txs.set(id, { id, sender: payer.addr.toString(), 'confirmed-round': ++chain.round, note: Buffer.from(p.note).toString('base64'), [asset === '0' ? 'payment-transaction' : 'asset-transfer-transaction']: transfer });
+  return id;
+}
+
+// ---- Helpers ------------------------------------------------------------------------------------------------
+let smtp: SMTPServer, submit: SMTPServer, app: FastifyInstance, smtpPort = 0, submitPort = 0, bob = '', admin = '';
+const last = () => one(pool, 'SELECT * FROM messages ORDER BY received_at DESC, id LIMIT 1');
+const get = (id: string) => one(pool, 'SELECT * FROM messages WHERE id = $1', [id]);
+
+async function mailFrom(o: { from?: string; env?: string; ip?: string; sign?: boolean; to?: string | string[]; headers?: string; body?: string; subject?: string } = {}) {
+  const from = o.from ?? 'alice@friend.test';
+  let raw = Buffer.from(`${o.headers ?? ''}From: Alice <${from}>\r\nTo: bob@example.com\r\nSubject: ${o.subject ?? 'Hello Bob'}\r\nMessage-ID: <${crypto.randomUUID()}@x>\r\nDate: Thu, 17 Dec 2026 10:00:00 +0000\r\nContent-Type: text/plain\r\n\r\n${o.body ?? 'Secret body text'}\r\n`);
+  if (o.sign ?? true) {
+    const { signatures } = await dkimSign(raw, { signatureData: [{ signingDomain: 'friend.test', selector: 's1', privateKey: theirs.pem }] });
+    raw = Buffer.concat([Buffer.from(signatures), raw]);
+  }
+  const client = createTransport({ host: '127.0.0.1', port: smtpPort, secure: false, ignoreTLS: true, name: 'mx.friend.test' });
+  // checkAuth sees the test client's address; XFORWARD itself is covered by the end-to-end test.
+  await client.sendMail({ envelope: { from: o.env ?? from, to: o.to ?? 'bob@example.com' }, raw });
+  return (await last())!;
+}
+const call = async (method: string, url: string, body?: object, cookie?: string, headers: Record<string, string> = {}) => {
+  const r = await app.inject({ method: method as 'GET', url, ...(body ? { payload: body } : {}), headers: { ...(cookie ? { cookie } : {}), ...headers }, remoteAddress: `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}` });
+  return { status: r.statusCode, body: r.json() as any, headers: r.headers, cookie: r.headers['set-cookie']?.toString().split(';')[0] };
+};
+async function signIn(userId: string): Promise<string> {
+  const link = await createInvite(pool, userId);
+  return (await call('POST', `/api/auth/setup/${link.split('/').pop()}`, { password: 'a long test password' })).cookie!;
+}
+const agentMail = (subject: string) => ({ to: 'bob@example.com', reply_to: 'bot@agent.test', subject, text: 'From an agent' });
+function signedPayment(required: any, over: { amount?: bigint; receiver?: string } = {}) {
+  const accepted = required.accepts[0];
+  const txn = algosdk.makeAssetTransferTxnWithSuggestedParamsFromObject({
+    sender: payer.addr, receiver: over.receiver ?? accepted.payTo, amount: over.amount ?? BigInt(accepted.amount), assetIndex: BigInt(accepted.asset),
+    note: crypto.getRandomValues(new Uint8Array(8)),
+    suggestedParams: { fee: 0, minFee: 1000, flatFee: true, firstValid: chain.round, lastValid: chain.round + 1000, genesisHash: Buffer.from('SGO1GKSzyE7IEPItTxCByw9x8FmnrCDexi9/cOUJOiI=', 'base64'), genesisID: 'testnet-v1.0' },
+  });
+  return { txid: txn.txID(), header: encodePaymentSignatureHeader({ x402Version: 2, accepted, payload: { paymentGroup: [Buffer.from(txn.signTxn(payer.sk)).toString('base64')], paymentIndex: 0 } }) };
+}
+
+before(async () => {
+  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
+  await migrate();
+  const base = `http://127.0.0.1:${await startWorld()}`;
+  await saveSettings(pool, settingsSchema.parse({ algorandNetwork: 'testnet', payToAlgorand: merchant, facilitatorUrl: base, indexerUrl: base, algodUrl: base }));
+  bob = (await one(pool, `INSERT INTO users (local_part, delivery_mode, forward_to) VALUES ('bob','forward','bob@gmail.test') RETURNING id`))!.id;
+  admin = (await one(pool, `INSERT INTO users (local_part, role) VALUES ('root1','admin') RETURNING id`))!.id;
+  await ensureRoleAliases(pool, admin);
+  smtp = createSmtpServer({ key: ours.pem }, resolver);
+  await new Promise<void>((ok) => smtp.listen(0, '127.0.0.1', () => ok()));
+  smtpPort = (smtp.server.address() as AddressInfo).port;
+  submit = createSubmitServer();
+  await new Promise<void>((ok) => submit.listen(0, '127.0.0.1', () => ok()));
+  submitPort = (submit.server.address() as AddressInfo).port;
+  app = await buildApp();
+});
+after(async () => { await app.close(); smtp.close(() => {}); submit.close(() => {}); world.close(); await pool.end(); });
+
+// ---- Receiving ----------------------------------------------------------------------------------------------
+test('an unknown but verified sender is held and gets a payment link', async () => {
+  const m = await mailFrom();
+  assert.equal(m.status, 'held');
+  assert.equal(m.auth_ok, true);
+  assert.equal(m.autoreply, 'sent');
+  assert.equal((await rows(pool, `SELECT * FROM outbox WHERE message_id = $1`, [m.id])).map((o) => o.kind).join(), 'autoreply');
+});
+test('a forged sender is held without any reply (no backscatter)', async () => {
+  const m = await mailFrom({ sign: false });
+  assert.equal(m.auth_ok, false);
+  assert.ok(['held', 'blocked'].includes(m.status));
+  assert.equal(await one(pool, `SELECT 1 FROM outbox WHERE message_id = $1`, [m.id]), undefined);
+});
+test('automatic mail, lists and bounces get no reply', async () => {
+  for (const o of [{ headers: 'Auto-Submitted: auto-generated\r\n' }, { headers: 'List-Id: <x.friend.test>\r\n' }, { env: '' }, { from: 'no-reply@friend.test' }]) {
+    const m = await mailFrom(o);
+    assert.equal(m.status, 'held');
+    assert.notEqual(m.autoreply, 'sent', JSON.stringify(o));
+  }
+});
+test('a whitelist entry lets verified mail through, and only verified mail', async () => {
+  const r = await tx((c) => addWhitelist(c, { userId: bob, pattern: 'carol@friend.test' }));
+  const real = await mailFrom({ from: 'carol@friend.test' });
+  assert.deepEqual([real.status, real.release_reason], ['released', 'whitelist']);
+  const forged = await mailFrom({ from: 'carol@friend.test', sign: false });
+  assert.notEqual(forged.status, 'released');
+  await pool.query('DELETE FROM whitelist WHERE id = $1', [r!.entry.id]);
+});
+test('adding to the whitelist releases mail that is already held', async () => {
+  const m = await mailFrom({ from: 'dave@friend.test' });
+  assert.equal(m.status, 'held');
+  const r = await tx((c) => addWhitelist(c, { userId: null, pattern: 'dave@friend.test' }));
+  assert.equal(r!.released, 1);
+  assert.equal((await get(m.id))!.status, 'released');
+});
+test('a domain entry covers subdomains only when asked to', async () => {
+  await addWhitelist(pool, { userId: bob, pattern: 'parent.test', allowUnauthenticated: true });
+  assert.equal((await mailFrom({ from: 'x@parent.test', sign: false })).status, 'released');
+  assert.notEqual((await mailFrom({ from: 'x@sub.parent.test', sign: false })).status, 'released');
+  assert.notEqual((await mailFrom({ from: 'x@evilparent.test', sign: false })).status, 'released');
+  await addWhitelist(pool, { userId: bob, pattern: '*.parent.test', allowUnauthenticated: true });
+  assert.equal((await mailFrom({ from: 'x@sub.parent.test', sign: false })).status, 'released');
+});
+test('postmaster and abuse accept everything; unknown users are refused', async () => {
+  assert.equal((await mailFrom({ to: 'abuse@example.com', sign: false })).release_reason, 'exempt');
+  await assert.rejects(mailFrom({ to: 'nobody@example.com' }), /No such mailbox/);
+  await assert.rejects(mailFrom({ to: 'bob@elsewhere.test' }), /No such mailbox/);
+  assert.match(await decide({ recipient: 'nobody@example.com', client_address: '203.0.113.1' }), /^REJECT/);
+  assert.equal(await decide({ recipient: 'bob@example.com', client_address: '203.0.113.1', sender: 'a@b.test' }), 'DUNNO');
+  for (let i = 0; i < 60; i++) await decide({ recipient: 'bob@example.com', client_address: `203.0.113.${i}`, sender: 'flood@b.test' });
+  assert.match(await decide({ recipient: 'bob@example.com', client_address: '203.0.113.99', sender: 'flood@b.test' }), /^DEFER/);
+});
+test('a forwarding loop is stopped', async () => {
+  assert.equal((await mailFrom({ headers: 'X-AlgoMail-Loop: bob@example.com\r\n' })).status, 'blocked');
+});
+
+// ---- Paying on chain ----------------------------------------------------------------------------------------
+async function heldWithQuote() {
+  const m = await mailFrom({ from: `u${++serial}@friend.test` });
+  const quote = (await quotesFor(pool, await getSettings(pool), m as any)).find((q) => q.asset_id === USDC)!;
+  return { m, quote, note: `algomail:${m.id}` };
+}
+test('the watcher releases a message once it is paid, and asks about the whitelist', async () => {
+  const { m, quote, note } = await heldWithQuote();
+  assert.equal(quote.amount, '50000');
+  putOnChain({ note, amount: quote.amount });
+  await watchPayments();
+  await watchPayments();   // the same transfer again must change nothing
+  const after = (await get(m.id))!;
+  assert.deepEqual([after.status, after.release_reason], ['released', 'paid']);
+  assert.equal((await rows(pool, 'SELECT * FROM payments WHERE message_id = $1', [m.id])).length, 1);
+  assert.equal((await rows(pool, `SELECT * FROM outbox WHERE message_id = $1 AND kind = 'forward'`, [m.id])).length, 1);
+  assert.ok(await one(pool, 'SELECT 1 FROM whitelist_prompts WHERE from_addr = $1', [m.from_addr]));
+});
+test('wrong asset, receiver or note releases nothing; part payments add up', async () => {
+  const { m, quote, note } = await heldWithQuote();
+  putOnChain({ note, amount: quote.amount, asset: '999' });
+  putOnChain({ note, amount: quote.amount, receiver: payer.addr.toString() });
+  putOnChain({ note: `algomail:${crypto.randomUUID()}`, amount: quote.amount });
+  putOnChain({ note, amount: 30_000 });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'held');
+  putOnChain({ note, amount: 20_000 });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'released');
+});
+test('the pay page hides blocked mail and refuses foreign tokens and transactions', async () => {
+  const { m } = await heldWithQuote();
+  const token = signId('pay', m.id);
+  const page = await call('GET', `/api/public/pay/${token}`);
+  assert.equal(page.body.status, 'held');
+  assert.equal(JSON.stringify(page.body).includes('Secret body'), false);
+  assert.equal((await call('GET', `/api/public/pay/${signId('whitelist', m.id)}`)).status, 404);
+  const foreign = signedPayment({ accepts: [{ payTo: merchant, amount: '50000', asset: USDC }] });
+  const blob = JSON.parse(Buffer.from(foreign.header, 'base64').toString()).payload.paymentGroup[0];
+  assert.equal((await call('POST', `/api/public/pay/${token}/submit`, { optionId: page.body.options[0].id, signed: blob })).status, 400);
+  const other = putOnChain({ note: 'algomail:other', amount: 50_000 });
+  assert.equal((await call('POST', `/api/public/pay/${token}/check`, { txid: other })).body.outcome, 'unmatched');
+});
+test('a payment that arrives shortly after expiry still delivers', async () => {
+  const { m, quote, note } = await heldWithQuote();
+  await pool.query(`UPDATE messages SET expires_at = now() - interval '1 hour' WHERE id = $1`, [m.id]);
+  await cleanup(pool);
+  assert.equal((await get(m.id))!.status, 'expired');
+  putOnChain({ note, amount: quote.amount });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'released');
+});
+
+// ---- x402 ---------------------------------------------------------------------------------------------------
+const x402 = (subject: string, header?: string) => call('POST', '/api/x402/send', agentMail(subject), undefined, header ? { 'payment-signature': header } : {});
+
+test('x402: 402 with requirements, then paid and accepted', async () => {
+  const first = await x402('paid');
+  assert.equal(first.status, 402);
+  const required = decodePaymentRequiredHeader(first.headers['payment-required'] as string) as any;
+  assert.deepEqual(required.accepts.map((a: any) => [a.network, a.asset, a.amount, a.payTo, a.extra.feePayer]), [[NET, USDC, '50000', merchant, merchant]]);
+  const pay = signedPayment(required);
+  const done = await x402('paid', pay.header);
+  assert.equal(done.status, 200);
+  assert.equal(done.body.status, 'accepted');
+  assert.ok(done.headers['payment-response']);
+  const m = (await get(done.body.id))!;
+  assert.deepEqual([m.status, m.release_reason, m.source], ['released', 'paid', 'x402']);
+  // Same payment, same email: same answer, no second settlement. Same payment, other email: refused.
+  const settles = fac.settles;
+  assert.equal((await x402('paid', pay.header)).body.id, done.body.id);
+  assert.equal((await x402('other', pay.header)).status, 409);
+  assert.equal(fac.settles, settles);
+});
+test('x402: underpaying or paying somebody else is refused even if the facilitator would agree', async () => {
+  const { body } = await x402('cheat');
+  assert.equal((await x402('cheat', signedPayment(body, { amount: 1n }).header)).status, 402);
+  assert.equal((await x402('cheat', signedPayment(body, { receiver: payer.addr.toString() }).header)).status, 402);
+  const lowered = { accepts: [{ ...body.accepts[0], amount: '1' }] };
+  assert.equal((await x402('cheat', signedPayment(lowered).header)).status, 402);
+  fac.verify = { isValid: false, invalidReason: 'invalid_exact_avm_simulation_failed' };
+  assert.equal((await x402('cheat', signedPayment(body).header)).status, 402);
+  fac.verify = { isValid: true };
+  assert.equal(await one(pool, `SELECT 1 FROM messages WHERE subject = 'cheat'`), undefined);
+  assert.equal((await x402('cheat', 'garbage')).status, 400);
+});
+test('x402: a lost settlement answer is resolved from the chain', async () => {
+  const { body } = await x402('lost');
+  let txid = '';
+  fac.settle = (id) => { txid = id; return 'hang'; };
+  const pay = signedPayment(body);
+  const r = await x402('lost', pay.header);
+  assert.equal(r.status, 202);
+  assert.equal((await get(r.body.id))!.status, 'settling');
+  await pool.query(`UPDATE payments SET created_at = now() - interval '1 minute' WHERE txid = $1`, [txid]);
+  await reconcileX402();
+  assert.equal((await get(r.body.id))!.status, 'settling', 'not visible yet, so undecided');
+  putOnChain({ id: txid, note: 'x402', amount: 50_000 });
+  await reconcileX402();
+  assert.equal((await get(r.body.id))!.status, 'released');
+
+  // And one that never made it: failed only after its last valid round.
+  const second = await x402('lost2', signedPayment(body).header);
+  await pool.query(`UPDATE payments SET created_at = now() - interval '1 minute' WHERE txid = $1`, [txid]);
+  await reconcileX402();
+  assert.equal((await get(second.body.id))!.status, 'settling');
+  chain.round += 2000;
+  await reconcileX402();
+  assert.equal((await one(pool, 'SELECT status FROM payments WHERE message_id = $1', [second.body.id]))!.status, 'failed');
+  assert.equal((await get(second.body.id))!.status, 'deleted');
+  fac.settle = null;
+});
+test('x402: a refusal before broadcast is final, and the mail is not kept', async () => {
+  const { body } = await x402('refused');
+  fac.settle = () => ({ status: 200, body: { success: false, errorReason: 'invalid_exact_avm_simulation_failed', transaction: '', network: NET } });
+  assert.equal((await x402('refused', signedPayment(body).header)).status, 402);
+  fac.settle = null;
+  assert.equal((await one(pool, `SELECT status FROM messages WHERE subject = 'refused'`))!.status, 'deleted');
+});
+
+// ---- Forwarding ---------------------------------------------------------------------------------------------
+test('forwarded mail passes authentication at the next server', async () => {
+  const selfZone = { ...zone, 'TXT mail1._domainkey.example.com': [ours.dns], 'TXT example.com': ['v=spf1 ip4:198.51.100.5 -all'], 'TXT _dmarc.example.com': ['v=DMARC1; p=reject'] };
+  const gmailDns = async (name: string, type: string) => {
+    const f = (selfZone as Record<string, string[]>)[`${type} ${name}`];
+    if (!f) throw Object.assign(new Error('nx'), { code: 'ENOTFOUND' });
+    return f.map((t) => [t]);
+  };
+  const arrive = async (m: Record<string, any>, from: string) => {
+    const { raw } = (await one(pool, 'SELECT raw FROM message_raw WHERE message_id = $1', [m.id]))!;
+    const out = await buildForward(raw, { source: m.source, status: 'paid', rcptAddr: m.rcpt_addr, fromAddr: m.from_addr, fromName: m.from_name, authHeaders: m.auth_headers, dkimAligned: m.auth.dkimAligned, policy: m.auth.policy }, { key: ours.pem });
+    return { text: out.toString(), auth: await checkAuth(out, { ip: '198.51.100.5', helo: 'mx.example.com', sender: bounceAddress(crypto.randomUUID()) }, from, null, gmailDns) };
+  };
+  const signed = await arrive(await mailFrom(), 'alice@friend.test');
+  assert.equal(signed.auth.dmarc, 'pass');
+  assert.match(signed.text, /^From: Alice <alice@friend\.test>/m);
+  assert.match(signed.text, /^ARC-Seal:/m);
+  // This domain enforces DMARC but does not sign, so From has to become ours.
+  const unsigned = await arrive(await mailFrom({ from: 'zoë@spfonly.test'.replace('ë', 'e'), sign: false }), 'relay@example.com');
+  assert.equal(unsigned.auth.dmarc, 'pass');
+  assert.match(unsigned.text, /^From: "Alice \(zoe@spfonly\.test\) via AlgoMail" <relay@example\.com>/m);
+  assert.match(unsigned.text, /^Reply-To: Alice <zoe@spfonly\.test>/m);
+  const agent = await arrive((await one(pool, `SELECT * FROM messages WHERE source = 'x402' AND status = 'released' LIMIT 1`))!, 'send@example.com');
+  assert.equal(agent.auth.dmarc, 'pass');
+});
+test('a bounce marks the delivery it belongs to', async () => {
+  const job = (await one(pool, `INSERT INTO outbox (kind, rcpt, status) VALUES ('invite','x@y.test','sent') RETURNING id`))!;
+  const body = 'Action: failed\r\nDiagnostic-Code: smtp; 550 5.1.1 unknown user\r\n';
+  await mailFrom({ from: 'mailer-daemon@y.test', env: '', sign: false, to: bounceAddress(job.id), body }).catch(() => {});
+  const row = (await one(pool, 'SELECT status, last_error FROM outbox WHERE id = $1', [job.id]))!;
+  assert.equal(row.status, 'bounced');
+  assert.match(row.last_error, /550 5\.1\.1/);
+});
+
+// ---- Portal and admin ---------------------------------------------------------------------------------------
+test('roles, privacy and CSRF', async () => {
+  const bobCookie = await signIn(bob);
+  const adminCookie = await signIn(admin);
+  const m = await mailFrom({ from: 'private@friend.test' });
+  const held = await call('GET', `/api/me/messages/${m.id}`, undefined, bobCookie);
+  assert.equal(held.body.body, null);
+  assert.equal(JSON.stringify(held.body).includes('Secret body'), false);
+  assert.equal((await call('GET', `/api/me/messages/${m.id}`, undefined, adminCookie)).status, 404, 'admins cannot open other people’s mail');
+  assert.equal((await call('GET', '/api/admin/stats', undefined, bobCookie)).status, 403);
+  assert.equal((await call('GET', '/api/admin/stats')).status, 401);
+  assert.equal((await call('GET', '/api/admin/stats', undefined, adminCookie)).status, 200);
+  assert.equal((await call('POST', `/api/me/messages/${m.id}/release`, {}, bobCookie, { origin: 'https://evil.test', host: 'mail.example.com' })).status, 403);
+  assert.equal((await call('POST', `/api/me/messages/${m.id}/release`, {}, bobCookie, { origin: 'https://mail.example.com', host: 'mail.example.com' })).status, 200);
+  assert.equal((await call('GET', `/api/me/messages/${m.id}`, undefined, bobCookie)).body.body.text.trim(), 'Secret body text');
+});
+test('moving the payment address needs the password and is logged', async () => {
+  const cookie = await signIn(admin);
+  const { settings } = (await call('GET', '/api/admin/settings', undefined, cookie)).body;
+  const changed = { ...settings, payToAlgorand: payer.addr.toString() };
+  assert.equal((await call('PUT', '/api/admin/settings', { settings: changed }, cookie)).status, 428);
+  assert.equal((await call('PUT', '/api/admin/settings', { settings: changed, password: 'wrong' }, cookie)).status, 403);
+  assert.equal((await call('PUT', '/api/admin/settings', { settings: { ...changed, payToAlgorand: 'NOTANADDRESS' }, password: 'a long test password' }, cookie)).status, 400);
+  assert.equal((await call('PUT', '/api/admin/settings', { settings: changed, password: 'a long test password' }, cookie)).status, 200);
+  assert.ok(await one(pool, `SELECT 1 FROM audit_log WHERE action = 'settings.changed' AND detail ? 'payToAlgorand'`));
+  await assert.rejects(pool.query('DELETE FROM audit_log'), /append-only/);
+  await call('PUT', '/api/admin/settings', { settings, password: 'a long test password' }, cookie);
+});
+test('every admin list, filter and form works', async () => {
+  const cookie = await signIn(admin);
+  for (const path of ['users', 'whitelist', 'messages', 'messages?status=held&q=friend', 'payments', 'payments?q=TX', 'settings', 'payment-check', 'audit?q=login', 'stats']) {
+    assert.equal((await call('GET', `/api/admin/${path}`, undefined, cookie)).status, 200, path);
+  }
+  const u = { name: 'erin', deliveryMode: 'forward', forwardTo: 'erin@gmail.test', requirePayment: true };
+  const created = await call('POST', '/api/admin/users', u, cookie);
+  assert.match(created.body.link, /\/setup\//);
+  assert.equal((await call('POST', '/api/admin/users', u, cookie)).status, 409);
+  assert.equal((await call('POST', '/api/admin/users', { ...u, name: 'frank', forwardTo: 'x@example.com' }, cookie)).status, 400);
+  assert.equal((await call('POST', '/api/admin/users', { ...u, name: 'bounce' }, cookie)).status, 400);
+  assert.equal((await call('POST', `/api/admin/users/${created.body.id}/aliases`, { name: 'sales', bypass: true }, cookie)).status, 200);
+  assert.equal((await call('PUT', `/api/admin/users/${created.body.id}`, { ...u, active: false }, cookie)).status, 200);
+  assert.match(await decide({ recipient: 'erin@example.com' }), /^REJECT/);
+  assert.equal((await call('POST', '/api/admin/assets', { network: NET, assetId: '123', symbol: 'TEST', decimals: 2, enabled: true, priceMode: 'fixed', fixedAmount: '10' }, cookie)).status, 200);
+  const info = (await call('GET', '/api/public/info')).body;
+  assert.ok(info.options.some((o: any) => o.symbol === 'TEST' && o.amount === '10'));
+  assert.equal((await call('DELETE', `/api/admin/users/${created.body.id}`, { password: 'a long test password' }, cookie)).status, 200);
+  for (const path of ['messages', 'messages?status=released&q=50%25', 'whitelist', 'prompts', 'payments']) {
+    assert.equal((await call('GET', `/api/me/${path}`, undefined, await signIn(bob))).status, 200, path);
+  }
+});
+test('invitations: the person picks an address, once, and names are protected', async () => {
+  const cookie = await signIn(admin);
+  const invite = async (b: object) => call('POST', '/api/admin/invitations', b, cookie);
+  assert.equal((await invite({ email: 'nope' })).status, 400);
+  assert.equal((await invite({ email: 'bob@example.com' })).status, 400, 'users here need no invitation');
+  assert.equal((await invite({ email: 'kim@friend.test', name: 'bob' })).status, 409, 'a taken name cannot be kept');
+  const kim = await invite({ email: 'Kim@Friend.test', message: 'Hi Kim,\nhere is your account.' });
+  assert.equal(kim.status, 200);
+  assert.equal((await invite({ email: 'kim@friend.test' })).status, 409, 'one open invitation per person');
+  const token = (l: string) => l.split('/join/')[1]!;
+  const t = token(kim.body.link);
+
+  const mail = (await one(pool, `SELECT * FROM outbox WHERE kind = 'invitation' ORDER BY created_at DESC LIMIT 1`))!;
+  assert.equal(mail.rcpt, 'kim@friend.test');
+  const { invitationMail } = await import('../src/templates.js');
+  const m = invitationMail(mail.data);
+  assert.ok(m.text.includes(kim.body.link) && m.text.includes('> here is your account.'));
+  assert.doesNotMatch(invitationMail({ ...mail.data, message: '<script>x</script>' }).html, /<script>/);
+
+  const page = await call('GET', `/api/auth/join/${t}`);
+  assert.equal(page.body.email, 'kim@friend.test');
+  assert.equal(page.body.localPart, null);
+  const check = async (n: string) => (await call('GET', `/api/auth/join/${t}/name?name=${n}`)).body.problem;
+  assert.equal(await check('kim'), null);
+  assert.match(await check('bob'), /taken/);
+  assert.match(await check('postmaster'), /reserved/);
+  assert.match(await check('admin'), /reserved/);
+  assert.match(await check('-x'), /letters/);
+  const kept = await invite({ email: 'lou@friend.test', name: 'lou' });
+  assert.match(await check('lou'), /kept for somebody else/);
+
+  assert.equal((await call('POST', `/api/auth/join/${t}`, { name: 'kim', password: 'short' })).status, 400);
+  assert.equal((await call('POST', `/api/auth/join/${t}`, { name: 'bob', password: 'a long kim password' })).status, 409);
+  const joined = await call('POST', `/api/auth/join/${t}`, { name: 'Kim', displayName: 'Kim K', password: 'a long kim password' });
+  assert.equal(joined.status, 200);
+  assert.equal(joined.body.address, 'kim@example.com');
+  assert.match(String(joined.headers['set-cookie']), /session/i, 'signed in right away');
+  const user = (await one(pool, `SELECT * FROM users WHERE local_part = 'kim'`))!;
+  assert.ok(user.password_hash.startsWith('$argon2id$') && user.delivery_mode === 'local' && user.can_send && user.require_payment && user.role === 'user');
+  assert.equal((await call('POST', `/api/auth/join/${t}`, { name: 'kim2', password: 'a long kim password' })).status, 404, 'the link works once');
+  assert.equal((await call('GET', `/api/auth/join/${t}`)).status, 404);
+  assert.equal((await call('POST', '/api/auth/login', { login: 'kim', password: 'a long kim password' })).status, 200);
+
+  // The kept name is given even though people could not choose such a name; sending again replaces the link.
+  const again = await call('POST', `/api/admin/invitations/${kept.body.id}/send`, {}, cookie);
+  assert.equal((await call('GET', `/api/auth/join/${token(kept.body.link)}`)).status, 404, 'the old link stopped working');
+  assert.equal((await call('POST', `/api/auth/join/${token(again.body.link)}`, { name: 'ignored', password: 'a long lou password' })).body.address, 'lou@example.com');
+
+  const gone = await invite({ email: 'max@friend.test' });
+  assert.equal((await call('DELETE', `/api/admin/invitations/${gone.body.id}`, undefined, cookie)).status, 200);
+  assert.equal((await call('POST', `/api/auth/join/${token(gone.body.link)}`, { name: 'maxi', password: 'a long max password' })).status, 404);
+  const list = (await call('GET', '/api/admin/invitations', undefined, cookie)).body.items;
+  assert.deepEqual(list.map((i: any) => i.status).sort(), ['joined', 'joined', 'withdrawn']);
+  assert.equal((await call('GET', '/api/admin/invitations', undefined, await signIn(bob))).status, 403);
+  assert.equal((await call('POST', '/api/admin/invitations', { email: 'x@friend.test' })).status, 401);
+});
+test('a user sets an own price and account; payments go straight there', async () => {
+  const pia = (await one(pool, `INSERT INTO users (local_part) VALUES ('pia') RETURNING id`))!.id;
+  const cookie = await signIn(pia);
+  const own = algosdk.generateAccount().addr.toString();
+  const put = (b: object) => call('PUT', '/api/me/payment-settings', b, cookie);
+  assert.equal((await put({ priceUsd: 0.001, payToAlgorand: '' })).status, 400, 'below the lowest price');
+  assert.equal((await put({ priceUsd: 50, payToAlgorand: '' })).status, 400, 'above the highest price');
+  assert.equal((await put({ priceUsd: null, payToAlgorand: 'NOTANADDRESS' })).status, 400);
+  assert.equal((await put({ priceUsd: 0.1, payToAlgorand: own })).status, 428, 'moving the money needs the password');
+  assert.equal((await put({ priceUsd: 0.1, payToAlgorand: own, password: 'wrong' })).status, 403);
+  const refused = await put({ priceUsd: 0.1, payToAlgorand: own, password: 'a long test password' });
+  assert.equal(refused.status, 400, 'an account that can receive nothing would leave senders without a link');
+  assert.match(refused.body.message, /opted in to asset 10458941/);
+  chain.accounts.set(own, { amount: 0, assets: [USDC] });
+  const saved = await put({ priceUsd: 0.1, payToAlgorand: own, password: 'a long test password' });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.body.ready, [USDC]);
+  assert.equal((await put({ priceUsd: 0.2, payToAlgorand: own })).status, 200, 'the price alone needs no password');
+  const view = (await call('GET', '/api/me/payment-settings', undefined, cookie)).body;
+  assert.deepEqual([view.priceUsd, view.payToAlgorand, view.assets.find((a: any) => a.assetId === USDC).ready], [0.2, own, true]);
+  assert.ok(await one(pool, `SELECT 1 FROM audit_log WHERE action = 'user.payment_settings' AND detail->>'payToAlgorand' = $1`, [own]));
+
+  // Mail to Pia: the link asks for her price, paid to her account, and only in what her account accepts.
+  const m = await mailFrom({ from: `p${++serial}@friend.test`, to: 'pia@example.com' });
+  assert.equal(m.status, 'held');
+  const quotes = await quotesFor(pool, await getSettings(pool), m as any);
+  assert.deepEqual(quotes.map((q) => [q.asset_id, q.amount, q.pay_to]), [[USDC, '200000', own]]);
+  putOnChain({ note: `algomail:${m.id}`, amount: '200000', receiver: merchant });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'held', 'paying the server instead of Pia does not count');
+  putOnChain({ note: `algomail:${m.id}`, amount: '200000', receiver: own });
+  await watchPayments();
+  assert.equal((await get(m.id))!.status, 'released');
+
+  const agent = await call('POST', '/api/x402/send', { ...agentMail('to pia'), to: 'pia@example.com' });
+  const required = decodePaymentRequiredHeader(agent.headers['payment-required'] as string) as any;
+  assert.deepEqual(required.accepts.map((a: any) => [a.amount, a.payTo]), [['200000', own]]);
+
+  // Switched off by the administrator: the server's account again, and users cannot change anything.
+  const s = await getSettings(pool);
+  await saveSettings(pool, { ...s, userPayments: false });
+  const later = await mailFrom({ from: `p${++serial}@friend.test`, to: 'pia@example.com' });
+  assert.ok((await quotesFor(pool, await getSettings(pool), later as any)).every((q) => q.pay_to === merchant));
+  assert.equal((await put({ priceUsd: 0.3, payToAlgorand: '' })).status, 403);
+  await saveSettings(pool, s);
+  // Clearing the address needs the password too, and sends payments back to the server.
+  assert.equal((await put({ priceUsd: null, payToAlgorand: '', password: 'a long test password' })).status, 200);
+  const last = await mailFrom({ from: `p${++serial}@friend.test`, to: 'pia@example.com' });
+  const back = await quotesFor(pool, await getSettings(pool), last as any);
+  assert.ok(back.every((q) => q.pay_to === merchant) && back.find((q) => q.asset_id === USDC)!.amount === '50000');
+});
+test('the web form holds mail until it is paid, even from a whitelisted address', async () => {
+  await addWhitelist(pool, { userId: null, pattern: 'vip@friend.test' });
+  const r = await call('POST', '/api/public/send', { ...agentMail('From the form'), reply_to: 'vip@friend.test' });
+  assert.equal(r.status, 200);
+  assert.equal((await call('GET', `/api/public/pay/${r.body.token}`)).body.status, 'held');
+  assert.equal((await call('POST', '/api/public/send', { ...agentMail('x'), to: 'nobody@example.com' })).status, 404);
+  assert.equal((await call('POST', '/api/public/send', { ...agentMail('x'), website: 'http://spam' })).status, 422);
+});
+
+// ---- Sending --------------------------------------------------------------------------------------------------
+async function userSends(o: { env?: string; from?: string; to?: string | string[]; headers?: string; subject?: string } = {}) {
+  const env = o.env ?? 'lena@example.com';
+  const raw = `${o.headers ?? ''}Received: from [192.168.1.5] (home.example [198.51.100.9])\r\nFrom: Lena <${o.from ?? env}>\r\nTo: x@friend.test\r\nBcc: hidden@friend.test\r\nSubject: ${o.subject ?? 'From Lena'}\r\n\r\nHi\r\n`;
+  const client = createTransport({ host: '127.0.0.1', port: submitPort, secure: false, ignoreTLS: true, name: 'postfix' });
+  await client.sendMail({ envelope: { from: env, to: o.to ?? 'x@friend.test' }, raw });
+  return (await one(pool, 'SELECT * FROM sent_messages ORDER BY created_at DESC LIMIT 1'))!;
+}
+let lena = '';
+test('a user sends: cleaned, queued once per recipient, and answers are free', async () => {
+  lena = (await one(pool, `INSERT INTO users (local_part) VALUES ('lena') RETURNING id`))!.id;
+  const sent = await userSends({ to: ['x@friend.test', 'y@friend.test', 'X@friend.test'] });
+  const raw = (sent.raw as Buffer).toString();
+  assert.doesNotMatch(raw, /Bcc|hidden|Received|198\.51/i);
+  assert.match(raw, /Message-ID: <.+@example\.com>/);
+  assert.match(raw, /\r\nDate: .+\+0000\r\n/);
+  assert.deepEqual((await rows(pool, 'SELECT kind, rcpt FROM outbox WHERE sent_id = $1 ORDER BY rcpt', [sent.id])).map((r) => `${r.kind} ${r.rcpt}`), ['send x@friend.test', 'send y@friend.test']);
+  const answer = await mailFrom({ from: 'x@friend.test', to: 'lena@example.com' });
+  assert.deepEqual([answer.status, answer.release_reason], ['released', 'whitelist']);
+  assert.equal((await one(pool, 'SELECT kind, rcpt FROM outbox WHERE message_id = $1', [answer.id]))!.kind, 'mailbox');
+  assert.notEqual((await mailFrom({ from: 'x@friend.test', to: 'lena@example.com', sign: false })).status, 'released');
+});
+test('nobody can send as somebody else', async () => {
+  await assert.rejects(userSends({ from: 'bob@example.com' }), /own addresses/);
+  await assert.rejects(userSends({ from: 'ceo@bank.test' }), /own addresses/);
+  await assert.rejects(userSends({ headers: 'From: Boss <bob@example.com>\r\n' }), /own addresses/);
+  await assert.rejects(userSends({ env: 'nobody@example.com' }), /may not send/);
+  await pool.query(`INSERT INTO aliases (local_part, user_id) VALUES ('sales', $1)`, [lena]);
+  assert.equal((await userSends({ from: 'sales@example.com' })).from_addr, 'sales@example.com');
+  const ask = (o: object) => decide({ recipient: 'a@b.test', sender: 'lena@example.com', sasl_username: 'lena', ...o });
+  assert.equal(await ask({}), 'DUNNO');
+  assert.equal(await ask({ sender: 'sales@example.com' }), 'DUNNO');
+  assert.match(await ask({ sender: 'bob@example.com' }), /^REJECT/);
+  assert.match(await ask({ sender: '' }), /^REJECT/);
+  assert.match(await ask({ recipient: 'nobody@example.com' }), /^REJECT 5.1.1/);
+  // Without a login the same question is about incoming mail, where foreign domains are refused.
+  assert.match(await ask({ sasl_username: '' }), /^REJECT/);
+  await pool.query('UPDATE users SET can_send = false WHERE id = $1', [lena]);
+  assert.match(await ask({}), /may not send/);
+  await assert.rejects(userSends(), /may not send/);
+  await pool.query('UPDATE users SET can_send = true WHERE id = $1', [lena]);
+});
+test('mail between users is delivered at once and costs nothing', async () => {
+  await userSends({ to: ['bob@example.com'], subject: 'Internal' });
+  const m = (await one(pool, `SELECT * FROM messages WHERE subject = 'Internal'`))!;
+  assert.deepEqual([m.status, m.source, m.auth_ok], ['released', 'internal', true]);
+  await assert.rejects(userSends({ to: 'nobody@example.com' }), /no mailbox/);
+});
+test('an automatic reply does not whitelist anybody; the daily limit holds', async () => {
+  await userSends({ to: 'spammer@friend.test', headers: 'Auto-Submitted: auto-replied\r\n' });
+  assert.equal(await one(pool, `SELECT 1 FROM whitelist WHERE value = 'spammer@friend.test'`), undefined);
+  const s = await getSettings(pool);
+  await saveSettings(pool, { ...s, sendPerUserPerDay: 3 });
+  await assert.rejects(userSends(), /limit of 3/);
+  await saveSettings(pool, s);
+});
+test('a bounce of sent mail is reported in the sender\'s mailbox, once', async () => {
+  const sent = await userSends({ subject: 'Will fail' });
+  const job = (await one(pool, `UPDATE outbox SET status = 'sent' WHERE sent_id = $1 RETURNING id`, [sent.id]))!;
+  const bounce = (action: string) => mailFrom({ from: 'mailer-daemon@friend.test', env: '', sign: false, to: bounceAddress(job.id), body: `Action: ${action}\r\nDiagnostic-Code: smtp; 550 no such person` });
+  await bounce('delayed'); await bounce('failed'); await bounce('failed');
+  const notes = await rows(pool, `SELECT m.subject, m.status, r.raw FROM messages m JOIN message_raw r ON r.message_id = m.id WHERE m.user_id = $1 AND m.from_addr = 'mailer-daemon@example.com' ORDER BY m.received_at`, [lena]);
+  assert.deepEqual(notes.map((n) => `${n.status} ${n.subject}`), ['released Delayed: Will fail', 'released Not delivered: Will fail']);
+  assert.match(notes[1]!.raw.toString(), /550 no such person/);
+});
+test('a deleted user leaves a note for the mailbox server', async () => {
+  await pool.query('DELETE FROM users WHERE id = $1', [lena]);
+  assert.ok(await one(pool, 'SELECT 1 FROM deleted_mailboxes WHERE id = $1', [lena]));
+  assert.equal(await one(pool, 'SELECT 1 FROM mailboxes WHERE id = $1', [lena]), undefined);
+});
