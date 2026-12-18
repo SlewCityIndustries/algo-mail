@@ -20,11 +20,16 @@ export const NETWORKS = {
   },
 } as const;
 
+/** Where Algorand postage goes when no receiving address has been set (slewcity.algo). */
+export const DEFAULT_PAY_TO_ALGORAND = 'SCPNGRT5VK7DQIIVCCCRXKUIVTPCRGWZAYORIED3YE2H33OWHQAEUX6GCM';
+
 const url = z.string().url().refine((u) => /^https?:/.test(u), 'must be an http(s) URL').or(z.literal(''));
 
 export const settingsSchema = z.object({
   algorandNetwork: z.enum(['mainnet', 'testnet']).default('mainnet'),
-  payToAlgorand: z.string().trim().refine((a) => a === '' || algosdk.isValidAddress(a), 'is not a valid Algorand address').default(''),
+  // Left empty, postage goes to the default account instead of not being offered.
+  payToAlgorand: z.string().trim().refine((a) => a === '' || algosdk.isValidAddress(a), 'is not a valid Algorand address')
+    .default('').transform((a) => a || DEFAULT_PAY_TO_ALGORAND),
   payToEvm: z.string().trim().regex(/^(0x[0-9a-fA-F]{40})?$/, 'is not a valid EVM address').default(''),
   facilitatorUrl: url.default('https://facilitator.goplausible.xyz'),
   algodUrl: url.default(''),      // empty: the network's public endpoint

@@ -93,7 +93,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
    - **No AAAA record for `mx`:** Postfix is set to IPv4, where sender reputation is simpler.
    - **Reverse DNS:** ask your server's provider to set the PTR record of the IP to `mx.example.com`. Many mail services refuse your mail without it.
 
-5. Open `https://mail.example.com/login`. Under **Pricing**, set your Algorand payment address. The overview warns you while something is missing, such as the USDC opt-in. To try everything with test money first, switch the network to TestNet.
+5. Open `https://mail.example.com/login`. Under **Pricing**, set your Algorand payment address (until you do, postage goes to the default account, slewcity.algo). The overview warns you while something is missing, such as the USDC opt-in. To try everything with test money first, switch the network to TestNet.
 
 6. Create your users, or invite them by email under **Invitations**, set up [phones and mail programs](docs/ADMIN.md#phones-and-mail-programs), and whitelist the senders they depend on: banks, shops, anything that sends sign-in codes. Automated senders cannot pay.
 
