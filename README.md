@@ -49,7 +49,7 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
 1. Get the code onto the server:
 
    ```bash
-   git clone https://github.com/bgsnyder84/algo-mail.git
+   git clone https://github.com/SlewCityIndustries/algo-mail.git
    cd algo-mail
    ```
 
