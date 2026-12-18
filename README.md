@@ -18,7 +18,6 @@ Every time somebody pays postage on Algorand, they also pay a **service fee of 0
 - The fee comes on top of your price: it never reduces the postage you receive.
 - Senders see it on the payment page, itemized, before they sign. You see it in the admin under **Pricing**.
 - Payments by agents through x402 carry no service fee: x402 makes exactly one transfer.
-- The address and amounts are in [`server/src/service-fee.ts`](server/src/service-fee.ts).
 
 ## What you get
 
