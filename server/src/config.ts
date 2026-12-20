@@ -33,6 +33,10 @@ export const config = {
   smtpPort: Number(env('SMTP_PORT', '2525')),
   /** Mail from signed-in users, passed on by Postfix. */
   submitPort: Number(env('SUBMIT_PORT', '2526')),
+  /** Redirects asked for by the users' filter rules, sent by Dovecot. */
+  redirectPort: Number(env('REDIRECT_PORT', '2527')),
+  /** The only address that may use the redirect port. Empty: any (tests). */
+  dovecotIp: env('DOVECOT_IP', ''),
   policyPort: Number(env('POLICY_PORT', '10040')),
   postfix: { host: env('POSTFIX_HOST', 'postfix'), port: Number(env('POSTFIX_PORT', '10025')) },
   dovecot: { host: env('DOVECOT_HOST', 'dovecot'), port: Number(env('DOVECOT_LMTP_PORT', '24')) },

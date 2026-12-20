@@ -22,7 +22,11 @@ for db in algomail roundcube; do
 done
 # Nobody may move files while they are copied. Mail that arrives meanwhile waits in the mailer.
 compose pause dovecot >/dev/null 2>&1; paused=1
-compose run --rm -T --no-deps --entrypoint tar dovecot -C /srv/mail -czf - . >"$work/mailboxes.tar.gz" 2>"$work/log" || { cat "$work/log" >&2; exit 1; }
+# A separate container without network: "compose run dovecot" would ask for Dovecot's fixed address, which the
+# paused container still holds.
+volume="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/srv/mail"}}{{.Name}}{{end}}{{end}}' "$(compose ps -q dovecot)")"
+[[ -n "$volume" ]] || { echo "Dovecot is not running, so its mailboxes cannot be found." >&2; exit 1; }
+docker run --rm --network none -v "$volume:/srv/mail:ro" --entrypoint tar algomail-dovecot -C /srv/mail -czf - . >"$work/mailboxes.tar.gz" 2>"$work/log" || { cat "$work/log" >&2; exit 1; }
 compose unpause dovecot >/dev/null 2>&1; paused=
 gzip -t "$work/mailboxes.tar.gz"
 cp -a "$ROOT/.env" "$ROOT/secrets" "$work/"

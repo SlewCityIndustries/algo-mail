@@ -175,13 +175,15 @@ export function buildNotification(m: Row, preview: 'full' | 'sender' | 'none'): 
 }
 
 /** Tells the phones of the message's user that it arrived. Never throws: mail delivery does not depend on it. */
-export async function notifyNewMail(messageId: string): Promise<void> {
+/** rcpt: the mailbox it went into, which is another user's when a filter rule passed the message on. */
+export async function notifyNewMail(messageId: string, rcpt?: string): Promise<void> {
   try {
     const cfg = pushConfig();
     if (!cfg.fcm && !cfg.apns) return;
     const m = await one(pool,
-      `SELECT m.id, m.user_id, m.from_name, m.from_addr, m.subject, u.local_part FROM messages m JOIN users u ON u.id = m.user_id
-        WHERE m.id = $1 AND u.active`, [messageId]);
+      `SELECT m.id, u.id AS user_id, m.from_name, m.from_addr, m.subject, u.local_part FROM messages m
+         JOIN users u ON u.id = COALESCE((SELECT id FROM users WHERE local_part = split_part($2, '@', 1)), m.user_id)
+        WHERE m.id = $1 AND u.active`, [messageId, rcpt ?? '']);
     if (!m) return;
     const devices = await rows(pool, 'SELECT id, platform, token FROM push_devices WHERE user_id = $1', [m.user_id]);
     if (!devices.length) return;

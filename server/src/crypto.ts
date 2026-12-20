@@ -13,11 +13,11 @@ const mac = (purpose: string, id: string): Buffer =>
 const safeEqual = (a: Buffer, b: Buffer): boolean => a.length === b.length && timingSafeEqual(a, b);
 
 /** A link token: the row's uuid plus an HMAC. Nothing secret has to be stored, and ids seen on chain are useless. */
-export function signId(purpose: 'pay' | 'whitelist', id: string): string {
+export function signId(purpose: 'pay' | 'whitelist' | 'ref', id: string): string {
   const raw = Buffer.from(id.replaceAll('-', ''), 'hex');
   return Buffer.concat([raw, mac(purpose, id).subarray(0, 18)]).toString('base64url');
 }
-export function readSignedId(purpose: 'pay' | 'whitelist', token: string): string | null {
+export function readSignedId(purpose: 'pay' | 'whitelist' | 'ref', token: string): string | null {
   const buf = Buffer.from(token, 'base64url');
   if (buf.length !== 34) return null;
   const id = hexToUuid(buf.subarray(0, 16).toString('hex'));

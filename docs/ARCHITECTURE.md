@@ -11,6 +11,9 @@ OUTGOING   mail program ──:465/587──► postfix ──► mailer ──�
 
 READING    mail program ──:993──► dovecot ◄──:143── webmail
 
+RULES      webmail ──:4190 (ManageSieve)──► dovecot keeps each user's filter rules and runs them on delivery
+           dovecot ──:2527 (redirect)──► mailer ──► send queue ──► postfix ──:25──► other server
+
 WEB        browser ──► proxy (nginx, or your own) ──► mail.     web (React) ──► api ──► database
                                                  └──► webmail.  roundcube
            api ──► x402 facilitator, Algorand node      mailer ──► Algorand indexer, Coinbase rate
@@ -44,7 +47,8 @@ TLS        certbot (Let's Encrypt) ──► proxy, and ──► certsync ─�
    6. Everything else is held. If the sender is verified and human, a payment link is queued.
 4. Release is a single database update that only works once, so a message cannot be delivered twice.
 5. A released message goes into the mailbox over LMTP, unchanged except for the `Authentication-Results` and `X-AlgoMail-Status` headers on top. The database keeps a copy for 30 days, for the portal and for another delivery.
-6. For users who forward instead: forwarding uses the envelope sender `bounce+<signed id>@example.com`. SPF passes at the next server, and a bounce finds its way back to the message. Mail with an intact DKIM signature goes out unchanged with an ARC seal. If the sender's domain enforces DMARC without a usable signature, From is rewritten.
+6. In the mailbox, Dovecot runs the user's filter rules (Sieve). Filing into folders happens there. A redirect goes to the mailer on port 2527, which accepts it only from Dovecot's fixed address (`server/src/redirect.ts`). It reads two header fields: `X-AlgoMail-Ref`, a signed reference that the mailer put on the mailbox copy, and Dovecot's `X-Sieve-Redirected-From`. The redirect is accepted only if that mailbox received that message from us. What goes out is the stored original, as in the next step; each address gets the message once, which also stops loops between users' rules.
+7. For users who forward instead: forwarding uses the envelope sender `bounce+<signed id>@example.com`. SPF passes at the next server, and a bounce finds its way back to the message. Mail with an intact DKIM signature goes out unchanged with an ARC seal. If the sender's domain enforces DMARC without a usable signature, From is rewritten.
 
 ## An email from a user
 
@@ -92,11 +96,12 @@ Mail from agents and the web form is sent as `"Name via <SITE_NAME>" <send@examp
 | `server/src/payments.ts`, `x402.ts`, `algorand.ts`, `pricing.ts` | Money |
 | `server/src/sending.ts` | Mail from users |
 | `server/src/smtp-in.ts`, `policy.ts`, `outbox.ts` | Between Postfix, Dovecot and the rules |
+| `server/src/redirect.ts` | Forwarding asked for by users' filter rules |
 | `server/src/http/` | API |
 | `server/migrations/` | Database. Add a new numbered file; never edit one that has run |
 | `web/src/` | Web app |
 | `postfix/entrypoint.sh`, `master.cf` | Postfix |
-| `dovecot/dovecot.conf` | Mailboxes and passwords |
+| `dovecot/dovecot.conf` | Mailboxes, passwords and filter rules |
 | `roundcube/config.php` | Webmail |
 | `proxy/sites.conf.template`, `40-algomail.sh` | The bundled reverse proxy |
 | `proxy/certbot.sh` | Getting and renewing the certificates |

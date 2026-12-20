@@ -147,7 +147,7 @@ The installer writes the important ones. Everything else in `.env` is explained 
 ## Limits to know about
 
 - **A new mail server has no reputation.** Even with perfect DNS, big providers may put your first emails into spam. Start with people who know you, and ask them to mark the mail as not spam. If your server's address has a bad history, use a [relay](docs/ADMIN.md#sending-through-a-relay).
-- **Mail only.** No calendar, no synchronised contacts, no out-of-office replies, no filter rules on the server. Mail programs can filter by themselves.
+- **Mail only.** No calendar, no synchronised contacts, no out-of-office replies. Filter rules, which sort into folders and forward, are in the webmail under Settings, Filters; see [Filter rules](docs/ADMIN.md#filter-rules).
 - **Attachments** up to about 18 MB in all, as with most providers.
 - **Native ALGO works for people, not through x402.** The x402 Algorand scheme only transfers ASAs, such as USDC. Agents that want to pay in ALGO can use the web form's invoice.
 - **Payments are final.** Nothing here can refund. To refund somebody, send it from your own wallet. The 0.1 ALGO service fee is not refundable.

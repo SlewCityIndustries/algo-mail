@@ -76,6 +76,15 @@ All devices and the webmail show the same folders. After a password change, ever
 - **Limit:** 500 recipients per user and day (System). It limits the damage if a password is stolen. This is not a newsletter server: mass mail would ruin your address's reputation.
 - **Failures:** if a message cannot be delivered, the sender gets a "Not delivered" message with the reason. After 4 hours of failed attempts they get a "Delayed" message; the server gives up after 5 days.
 
+## Filter rules
+
+In the webmail, **Settings, Filters** holds each user's own rules. A rule looks at From, To, Subject, any other header, the size or the text, and can match a whole address, a domain (*advanced options, domain part*), or words. It can then move the message into a folder, copy it there, mark it, delete it, forward it, or forward a copy and keep it. **Settings, Forwarding** is the short way to forward everything.
+
+- **They run on the server,** when a message is delivered, so they work for phones and mail programs too. They only see mail that is delivered: held mail meets the rules once it is paid or whitelisted. They do not touch mail that is already in the mailbox.
+- **Forwarding** sends the original, as received, the same way as for forwarding users: our envelope sender, an ARC seal, and "*Name (address) via AlgoMail*" where the sender's domain requires it. A user who may not send (*Can send* off) can forward only to other users here. Forwards count toward the daily limit under [Sending](#sending). Each address gets a message once, so rules that forward between users cannot loop. A failed forward leaves the message in the inbox.
+- **No automatic answers.** Out-of-office replies and "reject" are switched off: they would answer forged senders. The payment rules decide who hears back.
+- Rules live with the mailbox, in the `mailboxes` volume, and the backup includes them. A user can see the rules as text with *Actions, Edit filter set*.
+
 ## Whitelists
 
 Whitelist, then enter an address (`alice@example.com`) or a domain (`example.com`), and choose **Everyone** or one user. Users also manage their own list. Adding an entry at once delivers mail that is already held from that sender.
@@ -243,6 +252,10 @@ Open the message under All mail. *Payment link* says why:
 Only for users with a forwarding address. The message shows *Delivery bounced*: the reason is in its details. If it lands in spam there, the user should create a filter for mail with the header `X-AlgoMail-Status`.
 
 Some forwarded mail shows "*Name (address) via AlgoMail*" as its sender. That is on purpose: that sender's domain forbids forwarding without their signature, and the next server would refuse it otherwise. Replies still go to the real sender.
+
+### A filter rule does not forward
+
+`sudo ./install.sh logs dovecot` shows `failed to redirect message` with the reason, and `logs mailer` shows `filter rule passed mail on` for each forward that was accepted. The forward itself then appears with the message under *Incoming*, as for forwarding users. Common reasons: the user may not send, the daily limit, or a message that was already in the mailbox before this version (it has no reference and cannot be forwarded by a rule).
 
 ### Locked out
 

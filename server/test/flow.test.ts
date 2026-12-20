@@ -11,7 +11,7 @@ import { dkimSign } from 'mailauth';
 import { encodePaymentSignatureHeader, decodePaymentRequiredHeader } from '@x402/core/http';
 import { migrate, one, pool, rows, tx } from '../src/db.js';
 import { buildApp } from '../src/http/app.js';
-import { createSmtpServer, createSubmitServer } from '../src/smtp-in.js';
+import { createRedirectServer, createSmtpServer, createSubmitServer } from '../src/smtp-in.js';
 import { decide } from '../src/policy.js';
 import { bounceAddress, signId } from '../src/crypto.js';
 import { addWhitelist } from '../src/whitelist.js';
@@ -109,7 +109,7 @@ function putOnChain(p: { note: string; amount: number | string; asset?: string; 
 }
 
 // ---- Helpers ------------------------------------------------------------------------------------------------
-let smtp: SMTPServer, submit: SMTPServer, app: FastifyInstance, smtpPort = 0, submitPort = 0, bob = '', admin = '';
+let smtp: SMTPServer, submit: SMTPServer, redirect: SMTPServer, app: FastifyInstance, smtpPort = 0, submitPort = 0, redirectPort = 0, bob = '', admin = '';
 const last = () => one(pool, 'SELECT * FROM messages ORDER BY received_at DESC, id LIMIT 1');
 const get = (id: string) => one(pool, 'SELECT * FROM messages WHERE id = $1', [id]);
 
@@ -158,9 +158,12 @@ before(async () => {
   submit = createSubmitServer();
   await new Promise<void>((ok) => submit.listen(0, '127.0.0.1', () => ok()));
   submitPort = (submit.server.address() as AddressInfo).port;
+  redirect = createRedirectServer('');
+  await new Promise<void>((ok) => redirect.listen(0, '127.0.0.1', () => ok()));
+  redirectPort = (redirect.server.address() as AddressInfo).port;
   app = await buildApp();
 });
-after(async () => { await app.close(); smtp.close(() => {}); submit.close(() => {}); world.close(); await pool.end(); });
+after(async () => { await app.close(); smtp.close(() => {}); submit.close(() => {}); redirect.close(() => {}); world.close(); await pool.end(); });
 
 // ---- Receiving ----------------------------------------------------------------------------------------------
 test('an unknown but verified sender is held and gets a payment link', async () => {
@@ -665,6 +668,56 @@ test('mail between users is delivered at once and costs nothing', async () => {
   const m = (await one(pool, `SELECT * FROM messages WHERE subject = 'Internal'`))!;
   assert.deepEqual([m.status, m.source, m.auth_ok], ['released', 'internal', true]);
   await assert.rejects(userSends({ to: 'nobody@example.com' }), /no mailbox/);
+});
+// ---- Filter rules (Sieve in Dovecot) ------------------------------------------------------------------------
+/** What Dovecot sends when a rule of `via` redirects: the mailbox copy, with its own fields on top. */
+async function ruleRedirects(m: Record<string, any>, via: string, to: string, ref = signId('ref', m.id)) {
+  const { raw } = (await one(pool, 'SELECT raw FROM message_raw WHERE message_id = $1', [m.id]))!;
+  const copy = Buffer.concat([Buffer.from(`X-Sieve: Pigeonhole Sieve\r\nX-Sieve-Redirected-From: ${via}\r\nReturn-Path: <x@y.test>\r\nX-AlgoMail-Ref: ${ref}\r\n`), raw]);
+  const client = createTransport({ host: '127.0.0.1', port: redirectPort, secure: false, ignoreTLS: true, name: 'dovecot' });
+  return client.sendMail({ envelope: { from: via, to }, raw: copy });
+}
+const deliveries = async (id: string) => (await rows(pool, `SELECT kind, rcpt, data FROM outbox WHERE message_id = $1 AND kind IN ('mailbox','forward') ORDER BY created_at, rcpt`, [id]));
+test('a filter rule forwards mail its mailbox received, once per address, and nothing else', async () => {
+  const carl = (await one(pool, `INSERT INTO users (local_part, require_payment) VALUES ('carl', false) RETURNING id`))!.id;
+  await pool.query(`INSERT INTO users (local_part, require_payment) VALUES ('dora', false)`);
+  const m = await mailFrom({ to: 'carl@example.com', subject: 'Invoice 42' });
+  assert.equal(m.status, 'released');
+  const job = (await one(pool, `SELECT id FROM outbox WHERE message_id = $1 AND kind = 'mailbox'`, [m.id]))!;
+  await pool.query(`UPDATE outbox SET status = 'sent' WHERE id = $1`, [job.id]);
+
+  await ruleRedirects(m, 'carl@example.com', 'books@accountant.test');
+  await ruleRedirects(m, 'carl@example.com', 'Books@Accountant.test');
+  // To a colleague here: into her mailbox. Her own rule cannot send it back, but can pass it on.
+  await ruleRedirects(m, 'carl@example.com', 'dora@example.com');
+  await ruleRedirects(m, 'dora@example.com', 'carl@example.com');
+  await ruleRedirects(m, 'dora@example.com', 'dora@home.test');
+  assert.deepEqual((await deliveries(m.id)).map((d) => `${d.kind} ${d.rcpt} ${d.data.via ?? ''}`), [
+    'mailbox carl@example.com ', 'forward books@accountant.test carl@example.com', 'mailbox dora@example.com carl@example.com', 'forward dora@home.test dora@example.com',
+  ]);
+
+  // Only the mailbox that got the message, only with a genuine reference.
+  await assert.rejects(ruleRedirects(m, 'root1@example.com', 'thief@evil.test'), /not delivered to this mailbox/);
+  await assert.rejects(ruleRedirects(m, 'carl@example.com', 'thief@evil.test', signId('pay', m.id)), /Only mail that this server delivered/);
+  await assert.rejects(ruleRedirects(m, 'carl@example.com', 'thief@evil.test', 'nonsense'), /Only mail that this server delivered/);
+  await assert.rejects(ruleRedirects(m, 'carl@example.com', 'nobody@example.com'), /no mailbox/);
+  // Outside is sending: it needs the right to send, and counts toward the daily limit.
+  await pool.query('UPDATE users SET can_send = false WHERE id = $1', [carl]);
+  await assert.rejects(ruleRedirects(m, 'carl@example.com', 'other@accountant.test'), /may not send/);
+  await pool.query('UPDATE users SET can_send = true WHERE id = $1', [carl]);
+  const s = await getSettings(pool);
+  await saveSettings(pool, { ...s, sendPerUserPerDay: 1 });
+  await assert.rejects(ruleRedirects(m, 'carl@example.com', 'other@accountant.test'), /limit of 1/);
+  await saveSettings(pool, s);
+  assert.equal((await deliveries(m.id)).length, 4);
+
+  // What goes out is built from the stored original; a loop comes back to the mailbox whose rule forwarded.
+  const fwd = (await one(pool, `SELECT data FROM outbox WHERE message_id = $1 AND rcpt = 'dora@home.test'`, [m.id]))!;
+  const out = (await buildForward((await one(pool, 'SELECT raw FROM message_raw WHERE message_id = $1', [m.id]))!.raw,
+    { source: m.source, status: m.release_reason, rcptAddr: fwd.data.via, fromAddr: m.from_addr, fromName: m.from_name, authHeaders: m.auth_headers, dkimAligned: m.auth.dkimAligned, policy: m.auth.policy }, { key: ours.pem })).toString();
+  assert.match(out, /^X-AlgoMail-Loop: dora@example\.com\r\n/);
+  assert.doesNotMatch(out, /X-Sieve|X-AlgoMail-Ref/);
+  assert.equal((await mailFrom({ to: 'dora@example.com', headers: 'X-AlgoMail-Loop: dora@example.com\r\n' })).status, 'blocked');
 });
 test('an automatic reply does not whitelist anybody; the daily limit holds', async () => {
   await userSends({ to: 'spammer@friend.test', headers: 'Auto-Submitted: auto-replied\r\n' });

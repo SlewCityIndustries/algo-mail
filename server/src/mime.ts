@@ -164,6 +164,12 @@ export function prepareOutgoing(raw: Buffer): Buffer | null {
   return Buffer.concat([Buffer.from(kept.join('\r\n') + '\r\n\r\n', 'latin1'), body]);
 }
 
+/** The first field of that name in the header, unfolded. Fields added on the way are on top, so ours come first. */
+export function firstHeader(raw: Buffer, name: string): string {
+  const field = splitMessage(raw).fields.find((f) => fieldName(f) === name.toLowerCase());
+  return field ? field.slice(field.indexOf(':') + 1).replace(/\r\n[ \t]+/g, ' ').trim() : '';
+}
+
 const fieldName = (f: string): string => f.slice(0, f.indexOf(':')).trim().toLowerCase();
 /** latin1 keeps every byte as it was, whatever the charset. */
 function splitMessage(raw: Buffer): { fields: string[]; body: Buffer } {

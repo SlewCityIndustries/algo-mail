@@ -9,6 +9,7 @@ import { checkAuth, parseMail, type Dkim } from './mime.js';
 import { readBounceAddress } from './crypto.js';
 import { notifySender, submitMail } from './sending.js';
 import { scoreMail } from './spam.js';
+import { queueRedirect } from './redirect.js';
 import { log } from './log.js';
 
 const smtpError = (code: number, message: string): Error => Object.assign(new Error(message), { responseCode: code });
@@ -37,6 +38,26 @@ export function createSubmitServer(): SMTPServer {
     onData(stream, session, done) {
       const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : '';
       collect(stream, async (raw) => `Accepted as ${await submitMail(raw, from, session.envelope.rcptTo.map((r) => r.address))}`, done);
+    },
+  });
+}
+
+/**
+ * Redirects from the users' filter rules. Dovecot is the only peer, checked by its fixed address. It sends one
+ * message per redirect; a refusal leaves the message in the mailbox, and Dovecot logs why.
+ */
+export function createRedirectServer(allowedIp = config.dovecotIp): SMTPServer {
+  return new SMTPServer({
+    ...base, disabledCommands: [...base.disabledCommands],
+    size: config.maxMessageBytes + 1024 * 1024,   // Dovecot adds a few header fields
+    onConnect(session, done) {
+      const ip = session.remoteAddress.replace(/^::ffff:/, '');
+      // The healthcheck connects from loopback and leaves at once.
+      if (allowedIp && ip !== allowedIp && ip !== '127.0.0.1') return done(smtpError(554, 'Not for you'));
+      done();
+    },
+    onData(stream, session, done) {
+      collect(stream, async (raw) => `Queued ${await queueRedirect(raw, session.envelope.rcptTo.map((r) => r.address))}`, done);
     },
   });
 }

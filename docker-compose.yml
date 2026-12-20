@@ -27,6 +27,7 @@ x-app-env: &app-env
   DKIM_SELECTOR: ${DKIM_SELECTOR:-mail1}
   LOG_LEVEL: ${LOG_LEVEL:-info}
   MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-26214400}
+  DOVECOT_IP: "${MAIL_SUBNET_PREFIX:-10.89.25}.11"
   DB_PASSWORD_FILE: /run/secrets/db_password
   APP_SECRET_FILE: /run/secrets/app_secret
 
@@ -99,7 +100,7 @@ services:
     depends_on:
       db: { condition: service_healthy }
     healthcheck:
-      test: ["CMD", "node", "dist/healthcheck.js", "2525", "2526", "10040"]
+      test: ["CMD", "node", "dist/healthcheck.js", "2525", "2526", "2527", "10040"]
       interval: 15s
       timeout: 5s
       start_period: 30s
@@ -107,7 +108,8 @@ services:
     mem_limit: 768m
     pids_limit: 200
 
-  # The users' mailboxes: IMAP, and the password check for Postfix. Port 993 is for mail programs.
+  # The users' mailboxes: IMAP, the password check for Postfix, and the users' filter rules (Sieve). Port 993 is for
+  # mail programs; the webmail edits the rules on port 4190, which is not published.
   dovecot:
     restart: unless-stopped
     build: ./dovecot
@@ -116,13 +118,19 @@ services:
     environment:
       MX_HOST: ${MX_HOST:?}
       WEBMAIL_SUBNET: "${WEBMAIL_SUBNET_PREFIX:-10.89.26}.0/24"
+      MAILER_IP: "${MAIL_SUBNET_PREFIX:-10.89.25}.10"
     secrets: [db_dovecot_password]
     ports: ["${SMTP_BIND:-0.0.0.0}:993:993"]
     volumes:
       - mailboxes:/srv/mail
       - mail-certs:/certs:ro
     tmpfs: ["/run", "/tmp", "/var/lib/dovecot"]
-    networks: [backend, mail, webmail, smtp-public]
+    networks:
+      backend:
+      # Fixed, because the mailer takes forwarding requests from filter rules only from this address.
+      mail: { ipv4_address: "${MAIL_SUBNET_PREFIX:-10.89.25}.11" }
+      webmail:
+      smtp-public:
     # Dovecot starts as root to open its ports and then runs each part as its own unprivileged user.
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, KILL, NET_BIND_SERVICE, SETGID, SETUID, SYS_CHROOT]
@@ -131,7 +139,7 @@ services:
       api: { condition: service_healthy }        # creates the tables
       certsync: { condition: service_started }
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 993 && nc -z 127.0.0.1 24 && nc -z 127.0.0.1 12345"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 993 && nc -z 127.0.0.1 24 && nc -z 127.0.0.1 12345 && nc -z 127.0.0.1 4190"]
       interval: 15s
       timeout: 5s
       start_period: 20s
@@ -153,7 +161,7 @@ services:
       ROUNDCUBEMAIL_SMTP_SERVER: postfix
       ROUNDCUBEMAIL_SMTP_PORT: "10587"
       ROUNDCUBEMAIL_USERNAME_DOMAIN: ${MAIL_DOMAIN:?}
-      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,attachment_reminder
+      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,attachment_reminder,managesieve
       WEBMAIL_HOST: ${WEBMAIL_HOST:?}
       SITE_NAME: ${SITE_NAME:-AlgoMail}
       # Addresses whose X-Forwarded-For header is believed: the bundled proxy, and your own proxy's way in.

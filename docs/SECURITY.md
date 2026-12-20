@@ -39,7 +39,7 @@ The files inside are readable by other users on purpose: the containers run unde
 | --- | --- |
 | Mail per sending server | 200 recipients an hour, plus Postfix's connection limits |
 | Mail per sender address | 60 recipients an hour |
-| Mail a user sends | 500 recipients a day |
+| Mail a user sends | 500 recipients a day, forwards by filter rules included |
 | Sign-in to mail ports | 20 a minute per address at Postfix; growing delays at Dovecot |
 | Webmail sign-in | 5 wrong passwords a minute |
 | API per visitor | 300 requests a minute; web form 10 messages per 10 minutes; agents 60 a minute |

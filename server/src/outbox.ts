@@ -5,6 +5,7 @@ import { createTransport } from 'nodemailer';
 import { config } from './config.js';
 import { audit, one, pool, rows, type Row } from './db.js';
 import { bounceAddress, signId } from './crypto.js';
+import { REF_HEADER } from './redirect.js';
 import { buildForward, compose, signDkim, type Dkim } from './mime.js';
 import { autoreplyMail, invitationMail, invitePage, whitelistPromptMail } from './templates.js';
 import { quotesFor } from './payments.js';
@@ -47,7 +48,9 @@ async function build(job: Row, dkim: Dkim): Promise<{ raw: Buffer; envFrom: stri
 
   if (job.kind === 'mailbox') {
     // Nothing is rewritten here: the mailbox gets the original, with what we found out about the sender on top.
-    return m.raw ? { raw: Buffer.concat([Buffer.from(`X-AlgoMail-Status: ${m.release_reason}\r\n${m.auth_headers}`), m.raw]), envFrom: m.env_from } : null;
+    // The reference lets a filter rule in Dovecot have this message forwarded (redirect.ts).
+    const head = `${REF_HEADER}: ${signId('ref', m.id)}\r\nX-AlgoMail-Status: ${m.release_reason}\r\n${m.auth_headers}`;
+    return m.raw ? { raw: Buffer.concat([Buffer.from(head), m.raw]), envFrom: m.env_from } : null;
   }
   if (job.kind === 'forward') {
     if (!m.raw) return null;
@@ -94,7 +97,7 @@ export async function runOutbox(dkim: Dkim): Promise<number> {
       await pool.query(`UPDATE outbox SET status = 'sent', sent_at = now(), last_error = NULL WHERE id = $1`, [job.id]);
       log.info({ job: job.id, kind: job.kind, message: job.message_id }, 'handed over');
       // Not awaited: a slow push service must not hold up the queue.
-      if (job.kind === 'mailbox' && job.message_id) void notifyNewMail(job.message_id);
+      if (job.kind === 'mailbox' && job.message_id) void notifyNewMail(job.message_id, job.rcpt);
     } catch (err) {
       const code = (err as { responseCode?: number }).responseCode ?? 0;
       // Our own mailbox server comes back sooner or later, so never give up on it.

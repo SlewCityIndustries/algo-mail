@@ -23,3 +23,11 @@ $config['sent_mbox'] = 'Sent';
 $config['junk_mbox'] = 'Junk';
 $config['trash_mbox'] = 'Trash';
 $config['archive_mbox'] = 'Archive';
+
+// Filter rules (Settings, Filters and Forwarding). Dovecot keeps and runs them; see dovecot/dovecot.conf.
+$config['managesieve_host'] = 'dovecot:4190';      // plain, on a network of its own inside this server, like IMAP on 143
+$config['managesieve_auth_type'] = 'PLAIN';
+$config['managesieve_script_name'] = 'roundcube';
+$config['managesieve_vacation'] = 0;               // automatic answers are off in Dovecot, so the webmail hides them
+$config['managesieve_forward'] = 1;                // the simple "forward everything" page
+$config['managesieve_raw_editor'] = true;

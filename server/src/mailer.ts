@@ -5,7 +5,7 @@ import { config, loadDkimKey } from './config.js';
 import { migrate, pool, waitForDb } from './db.js';
 import { log } from './log.js';
 import { createPolicyServer } from './policy.js';
-import { createSmtpServer, createSubmitServer } from './smtp-in.js';
+import { createRedirectServer, createSmtpServer, createSubmitServer } from './smtp-in.js';
 import { runOutbox } from './outbox.js';
 import { cleanup } from './messages.js';
 import { reconcileX402, watchPayments } from './payments.js';
@@ -25,6 +25,9 @@ smtp.listen(config.smtpPort, '0.0.0.0');
 const submit = createSubmitServer();
 submit.on('error', (err) => log.error({ err }, 'submission listener error'));
 submit.listen(config.submitPort, '0.0.0.0');
+const redirect = createRedirectServer();
+redirect.on('error', (err) => log.error({ err }, 'redirect listener error'));
+redirect.listen(config.redirectPort, '0.0.0.0');
 const policy = createPolicyServer().listen(config.policyPort, '0.0.0.0');
 
 let stopping = false;
@@ -54,6 +57,7 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     timers.forEach(clearTimeout);
     policy.close();
     submit.close(() => {});
+    redirect.close(() => {});
     smtp.close(() => void pool.end().then(() => process.exit(0)));
     setTimeout(() => process.exit(0), 8000).unref();
   });
