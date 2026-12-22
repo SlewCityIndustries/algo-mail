@@ -38,15 +38,74 @@ Everything runs in Docker Compose: Postfix, Dovecot, Roundcube, PostgreSQL, a No
 
 ## What you need
 
-- A Linux server (Debian or Ubuntu are tested) with [Docker Engine and the Compose plugin](https://docs.docker.com/engine/install/), `openssl` and `curl`. 2 GB of RAM is enough.
+- A Linux server (Debian or Ubuntu are tested) with Git, Docker Engine and the Compose plugin, `openssl` and `curl`. A brand-new, empty server is fine: the [prerequisites](#prerequisites) below install all of it. 2 GB of RAM is enough.
 - A domain whose DNS you control.
 - A **static public IPv4 address**, and a provider that lets you set **reverse DNS** for it.
 - TCP ports **25** (in and out), **465**, **587** and **993** (in) open, and **80** and **443** for the web. Many providers block port 25 until you ask. If outgoing 25 stays blocked, use a relay: see [Sending through a relay](docs/ADMIN.md#sending-through-a-relay).
 - An Algorand account that receives the payments, opted in to USDC (ASA 31566704). Senders pay the [service fee](#service-fee) separately; it does not touch this account. Only its address is used. Never enter a private key or recovery phrase anywhere in this system.
 
+## Prerequisites
+
+These steps prepare an empty Debian (12 or 13) or Ubuntu (22.04, 24.04 or 26.04 LTS) server. Paste one block at a time and wait for it to finish. If you already have Git, Docker and Docker Compose, skip to [Install](#install).
+
+1. Connect to your server, with the IP address and login from your provider. Some providers use another name than `root`, such as `ubuntu` or `admin`:
+
+   ```bash
+   ssh root@YOUR.SERVER.IP
+   ```
+
+2. Update the system. If a question about a configuration file or restarting services appears, press Enter to keep the default:
+
+   ```bash
+   sudo apt-get update
+   sudo apt-get upgrade -y
+   ```
+
+   If you see `sudo: command not found`, which happens on minimal Debian servers, run this as `root`, then repeat the step:
+
+   ```bash
+   apt-get update && apt-get install -y sudo
+   ```
+
+3. Install Git and the basic tools:
+
+   ```bash
+   sudo apt-get install -y git curl openssl ca-certificates
+   ```
+
+4. Add Docker's official package source. The same block works on Debian and Ubuntu:
+
+   ```bash
+   . /etc/os-release
+   sudo install -m 0755 -d /etc/apt/keyrings
+   sudo curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc
+   sudo chmod a+r /etc/apt/keyrings/docker.asc
+   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/$ID $VERSION_CODENAME stable" | sudo tee /etc/apt/sources.list.d/docker.list
+   sudo apt-get update
+   ```
+
+5. Install Docker and Docker Compose. Docker starts by itself, now and after every reboot:
+
+   ```bash
+   sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+   ```
+
+6. Check that it all works. The first three commands each print a version number, the last one prints "Hello from Docker!":
+
+   ```bash
+   git --version
+   sudo docker --version
+   sudo docker compose version
+   sudo docker run --rm hello-world
+   ```
+
+7. If your provider has a firewall or "security group" in its control panel, allow incoming TCP ports 25, 80, 443, 465, 587 and 993, and keep 22 open for SSH. Ask the provider to unblock outgoing port 25 if it is closed.
+
+**Not a blank server?** If Docker came from your distribution's own packages (`docker.io`), follow [Docker's guide](https://docs.docker.com/engine/install/) to replace it. On other Linux distributions, use that guide in place of steps 4 and 5, and your own package manager for the rest.
+
 ## Install
 
-1. Get the code onto the server:
+1. Get the code onto the server. Run all the commands below from the `algo-mail` folder:
 
    ```bash
    git clone https://github.com/SlewCityIndustries/algo-mail.git
