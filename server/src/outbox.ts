@@ -76,8 +76,8 @@ async function build(job: Row, dkim: Dkim): Promise<{ raw: Buffer; envFrom: stri
     from: payments, to: job.rcpt, ...mail, inReplyTo: m.header_msgid ?? undefined,
     headers: { 'Auto-Submitted': 'auto-replied', 'X-Auto-Response-Suppress': 'All', Precedence: 'bulk' },
   });
-  // Empty envelope sender, as RFC 3834 asks of automatic replies: nobody can bounce or auto-reply to it.
-  return { raw: await signDkim(raw, dkim), envFrom: '' };
+  // Not the empty envelope sender: relays such as Amazon SES refuse it. Mail to the bounce address is only recorded, so no loops.
+  return { raw: await signDkim(raw, dkim), envFrom: bounceAddress(job.id) };
 }
 
 /** Hands due messages to Postfix or Dovecot. SKIP LOCKED keeps a second worker, if there ever is one, off the same rows. */
