@@ -775,6 +775,33 @@ test('a user is reminded of held mail as often as they chose, or never', async (
   for (const m of [first, second]) await call('POST', `/api/me/messages/${m.id}/delete`, {}, cookie);
   assert.equal(await sendHeldReminders(), 0, 'nothing is held any more');
 });
+test('a reminder waits for the hour the user picked, in their time zone', async () => {
+  const hugo = (await one(pool, `INSERT INTO users (local_part) VALUES ('hugo') RETURNING id`))!.id;
+  const cookie = await signIn(hugo);
+  const set = (b: object) => call('PUT', '/api/me/held-reminder', b, cookie);
+  const zone = 'Asia/Tokyo';
+  const hour = (await one(pool, 'SELECT extract(hour FROM now() AT TIME ZONE $1)::int AS h', [zone]))!.h as number;
+  assert.equal((await mailFrom({ from: `h${++serial}@friend.test`, to: 'hugo@example.com' })).status, 'held');
+  for (const bad of [{ hour: 24, timeZone: zone }, { hour }, { hour, timeZone: 'Mars/Base' }]) assert.equal((await set({ days: 2, ...bad })).status, 400);
+
+  assert.equal((await set({ days: 2, hour: (hour + 2) % 24, timeZone: zone })).status, 200);
+  assert.equal(await sendHeldReminders(), 0, 'not at another hour, even for the first one');
+  assert.equal((await set({ days: 2, hour, timeZone: 'Asia/Kolkata' })).status, 200);
+  assert.equal(await sendHeldReminders(), 0, 'the same hour in another zone is another time');
+  assert.equal((await set({ days: 2, hour, timeZone: zone })).status, 200);
+  const { user } = (await call('GET', '/api/auth/me', undefined, cookie)).body;
+  assert.deepEqual([user.heldReminderDays, user.heldReminderHour, user.heldReminderTimeZone], [2, hour, zone]);
+  assert.equal(await sendHeldReminders(), 1);
+  assert.equal(await sendHeldReminders(), 0, 'once in that hour');
+
+  // Days count by the calendar: a reminder sent late in the hour does not push the next one to a later hour.
+  const lastSent = (daysAgo: number) => pool.query(
+    `UPDATE users SET held_reminded_at = (date_trunc('hour', now() AT TIME ZONE $2) - make_interval(days => $3) + interval '59 minutes') AT TIME ZONE $2 WHERE id = $1`, [hugo, zone, daysAgo]);
+  await lastSent(1);
+  assert.equal(await sendHeldReminders(), 0);
+  await lastSent(2);
+  assert.equal(await sendHeldReminders(), 1);
+});
 test('a deleted user leaves a note for the mailbox server', async () => {
   await pool.query('DELETE FROM users WHERE id = $1', [lena]);
   assert.ok(await one(pool, 'SELECT 1 FROM deleted_mailboxes WHERE id = $1', [lena]));

@@ -199,10 +199,17 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     await pool.query('UPDATE users SET display_name = $2 WHERE id = $1', [req.user!.id, b.displayName]);
     return { ok: true };
   });
-  /** How many days between reminders about held mail (reminders.ts). null: never. */
+  /** Reminders about held mail (reminders.ts): the days between them (null: never), and the hour in the user's time zone (null: any). */
   app.put('/api/me/held-reminder', async (req) => {
-    const b = z.object({ days: z.number().int().min(1).max(30).nullable() }).parse(req.body);
-    await pool.query('UPDATE users SET held_reminder_days = $2 WHERE id = $1', [req.user!.id, b.days]);
+    const b = z.object({
+      days: z.number().int().min(1).max(30).nullable(), hour: z.number().int().min(0).max(23).nullable().default(null), timeZone: z.string().max(64).nullable().default(null),
+    }).parse(req.body);
+    // The database does the reckoning, so it must know the zone.
+    if (b.hour !== null && !(await one(pool, 'SELECT 1 FROM pg_timezone_names WHERE name = $1', [b.timeZone]))) {
+      throw new HttpError(400, 'This time zone is not known here');
+    }
+    await pool.query('UPDATE users SET held_reminder_days = $2, held_reminder_hour = $3, held_reminder_tz = $4 WHERE id = $1',
+      [req.user!.id, b.days, b.hour, b.hour === null ? null : b.timeZone]);
     return { ok: true };
   });
 }

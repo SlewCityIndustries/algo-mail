@@ -23,7 +23,7 @@ export const must = <T>(value: T | null | undefined | false, message = 'Not foun
 };
 export const uuidParam = (req: FastifyRequest): string => z.object({ id: z.uuid() }).parse(req.params).id;
 
-export interface SessionUser { id: string; local_part: string; display_name: string; role: 'user' | 'admin'; delivery_mode: string; can_send: boolean; forward_to: string | null; held_reminder_days: number | null }
+export interface SessionUser { id: string; local_part: string; display_name: string; role: 'user' | 'admin'; delivery_mode: string; can_send: boolean; forward_to: string | null; held_reminder_days: number | null; held_reminder_hour: number | null; held_reminder_tz: string | null }
 declare module 'fastify' {
   interface FastifyRequest { user: SessionUser | null }
 }
@@ -78,7 +78,7 @@ export async function buildApp(): Promise<FastifyInstance> {
     const token = req.cookies[COOKIE];
     if (token) {
       req.user = (await one(pool,
-        `SELECT u.id, u.local_part, u.display_name, u.role, u.delivery_mode, u.can_send, u.forward_to, u.held_reminder_days
+        `SELECT u.id, u.local_part, u.display_name, u.role, u.delivery_mode, u.can_send, u.forward_to, u.held_reminder_days, u.held_reminder_hour, u.held_reminder_tz
            FROM sessions s JOIN users u ON u.id = s.user_id
           WHERE s.token_hash = $1 AND s.expires_at > now() AND u.active`, [sha256(token)]) as Row as SessionUser | undefined) ?? null;
     }

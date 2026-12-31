@@ -40,7 +40,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     user: req.user && {
       address: `${req.user.local_part}@${config.domain}`, displayName: req.user.display_name, role: req.user.role,
       deliveryMode: req.user.delivery_mode, canSend: req.user.can_send, forwardTo: req.user.forward_to,
-      heldReminderDays: req.user.held_reminder_days,
+      heldReminderDays: req.user.held_reminder_days, heldReminderHour: req.user.held_reminder_hour, heldReminderTimeZone: req.user.held_reminder_tz,
     },
     webmailUrl: config.webmailUrl, mailHost: config.mxHost,
   }));

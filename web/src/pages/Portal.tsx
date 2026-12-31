@@ -173,24 +173,40 @@ function PaymentSettings() {
 
 const REMINDER_DAYS = [1, 2, 3, 4, 5, 6, 7, 10, 14, 21, 30];
 
-/** How often the user is reminded of email that waits for payment. */
+const hourName = (h: number) => new Date(2026, 0, 1, h).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+/** How often, and at what time, the user is reminded of email that waits for payment. */
 function HeldReminder() {
   const { user, refresh } = useSession();
   const [busy, run] = useAction();
+  const [changedDays, setDays] = useState<number | null>(null);
+  const [changedHour, setHour] = useState<string | null>(null);
+  const savedDays = user?.heldReminderDays ?? 0;
+  const days = changedDays ?? savedDays;
+  // 8:00 is only a suggestion for somebody who turns reminders on. Without a saved hour, they come at any time.
+  const hour = changedHour ?? String(user?.heldReminderHour ?? (savedDays ? '' : 8));
+  const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const saved = user?.heldReminderTimeZone;
   const save = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const days = Number(new FormData(e.currentTarget).get('days')) || null;
-    void run(() => api('/me/held-reminder', { days }, 'PUT').then(refresh), days ? 'Your reminder was saved.' : 'You will not get reminders about held email.');
+    const body = days && hour !== '' ? { days, hour: Number(hour), timeZone: here } : { days: days || null };
+    void run(() => api('/me/held-reminder', body, 'PUT').then(refresh), days ? 'Your reminder was saved.' : 'You will not get reminders about held email.')
+      .then((ok) => { if (ok) { setDays(null); setHour(null); } });
   };
   return (
     <Card className="p-5">
       <h2 className="font-bold">Reminders about held email</h2>
       <p className="mt-1 text-sm text-soft">An email that says how many messages are held waiting for payment, with their subject lines. You get none while nothing is held.</p>
       <form onSubmit={save} className="mt-4 grid gap-4">
-        <Select label="Remind me" name="days" key={user?.heldReminderDays ?? 0} defaultValue={user?.heldReminderDays ?? 0}>
+        <Select label="Remind me" value={days} onChange={(e) => setDays(Number(e.target.value))}>
           <option value={0}>Never</option>
           {REMINDER_DAYS.map((d) => <option key={d} value={d}>{d === 1 ? 'Every day' : `Every ${d} days`}</option>)}
         </Select>
+        {days > 0 && <Select label="Time" value={hour} onChange={(e) => setHour(e.target.value)}
+          hint={hour === '' ? 'As soon as a reminder is due.' : saved && saved !== here ? `Now set in ${saved} time. Saving here changes that to ${here} time.` : `In your time zone, ${here}. It can arrive a few minutes later.`}>
+          <option value="">Any time</option>
+          {Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{hourName(h)}</option>)}
+        </Select>}
         <Button type="submit" busy={busy} className="justify-self-start">Save reminder</Button>
       </form>
     </Card>

@@ -12,9 +12,17 @@ import { log } from './log.js';
 
 /** Subject lines in one reminder. The rest is only counted. */
 const LISTED = 20;
-/** Users who want reminders, whose last one is long enough ago, and who have mail waiting for payment now. */
+/**
+ * Users who want reminders, whose last one is long enough ago, and who have mail waiting for payment now.
+ * With a chosen hour, one goes out only during that hour of the user's day, and days are counted by their calendar.
+ */
 const DUE = `u.active AND u.held_reminder_days IS NOT NULL
-  AND (u.held_reminded_at IS NULL OR u.held_reminded_at <= now() - make_interval(days => u.held_reminder_days))
+  AND CASE WHEN u.held_reminder_hour IS NULL
+    THEN u.held_reminded_at IS NULL OR u.held_reminded_at <= now() - make_interval(days => u.held_reminder_days)
+    ELSE extract(hour FROM now() AT TIME ZONE u.held_reminder_tz) = u.held_reminder_hour
+      AND (u.held_reminded_at IS NULL
+        OR (now() AT TIME ZONE u.held_reminder_tz)::date - (u.held_reminded_at AT TIME ZONE u.held_reminder_tz)::date >= u.held_reminder_days)
+    END
   AND EXISTS (SELECT 1 FROM messages m WHERE m.user_id = u.id AND m.status = 'held' AND m.expires_at > now())`;
 
 /** Tells users about their held mail, as often as each of them chose. It arrives like any other mail. */
