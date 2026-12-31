@@ -1,6 +1,7 @@
 // Copyright (c) 2026 SlewCityIndustries
 // Licensed under the MIT License. See LICENSE file in the project root.
 
+import { z } from 'zod';
 import { audit, count, one, rows, type Queryable } from './db.js';
 import { config } from './config.js';
 import { parseAddress, RESERVED } from './address.js';
@@ -68,6 +69,30 @@ export async function releaseMessage(q: Queryable, id: string, reason: ReleaseRe
   await count(q, `released_${reason}`);
   if (reason === 'paid') await askWhitelist(q, m);
   return true;
+}
+
+/** One page of the lists at most. */
+export const bulkIds = z.array(z.uuid()).min(1).max(50).transform((ids) => [...new Set(ids)].sort());
+
+/**
+ * Delivers or deletes several waiting messages. Some may have been paid, delivered or deleted since the list was
+ * loaded; those are left alone. Returns the ids that were changed. With a user, only that user's messages count.
+ */
+export async function bulkWaiting(q: Queryable, ids: string[], action: 'release' | 'delete', userId: string | null): Promise<string[]> {
+  // Locked in one order, so that two of these at once cannot block each other.
+  const waiting = await rows(q,
+    `SELECT id FROM messages WHERE id = ANY($1::uuid[]) AND ($2::uuid IS NULL OR user_id = $2) AND status IN ('held','blocked','expired')
+      ORDER BY id FOR UPDATE`, [ids, userId]);
+  const changed: string[] = [];
+  for (const { id } of waiting) {
+    if (action === 'release') {
+      if (!(await releaseMessage(q, id, 'manual'))) continue;
+    } else {
+      await q.query(`UPDATE messages SET status = 'deleted' WHERE id = $1`, [id]);
+    }
+    changed.push(id);
+  }
+  return changed;
 }
 
 export async function queueDelivery(q: Queryable, m: { id: string; delivery_mode: string; forward_to: string | null; local_part: string }): Promise<void> {

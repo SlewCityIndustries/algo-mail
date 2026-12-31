@@ -78,6 +78,8 @@ All devices and the webmail show the same folders. After a password change, ever
 
 ## Filter rules
 
+**Several messages at once:** tick them in the webmail's list, then choose Archive, Delete, Move or Read above it. *All* takes the whole page; Select, All in the list's menu takes the whole folder. Select, Selection hides the check boxes on that device.
+
 In the webmail, **Settings, Filters** holds each user's own rules. A rule looks at From, To, Subject, any other header, the size or the text, and can match a whole address, a domain (*advanced options, domain part*), or words. It can then move the message into a folder, copy it there, mark it, delete it, forward it, or forward a copy and keep it. **Settings, Forwarding** is the short way to forward everything.
 
 - **They run on the server,** when a message is delivered, so they work for phones and mail programs too. They only see mail that is delivered: held mail meets the rules once it is paid or whitelisted. They do not touch mail that is already in the mailbox.
@@ -111,7 +113,7 @@ All under **Pricing**.
 
 ## Held mail and payments
 
-**All mail** shows held mail first. Open a row to see why it is held, whether a payment link was sent, and the spam score with its reasons. You can deliver without payment, delete, or deliver again. Administrators do not see message bodies here.
+**All mail** shows held mail first. Open a row to see why it is held, whether a payment link was sent, and the spam score with its reasons. You can deliver without payment, delete, or deliver again. Administrators do not see message bodies here. To deliver or delete several at once, tick them, or *Select all* for the page. Users can do the same under **Incoming**, and whitelist the senders.
 
 | Status | Meaning |
 | --- | --- |

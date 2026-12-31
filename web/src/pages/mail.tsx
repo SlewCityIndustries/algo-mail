@@ -2,8 +2,8 @@
 // Licensed under the MIT License. See LICENSE file in the project root.
 
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { when } from '../lib/api';
-import { Badge, Button, Check, Dialog, Input, Select, Table, useAction, useToast, type Tone } from '../lib/ui';
+import { api, when } from '../lib/api';
+import { Badge, Button, Check, cx, Dialog, Input, Select, Table, useAction, useToast, type Tone } from '../lib/ui';
 
 export interface Message {
   id: string; source: string; status: string; hold_reason: string | null; release_reason: string | null; rcpt_addr: string;
@@ -29,6 +29,63 @@ export function StatusBadges({ m }: { m: Message }) {
 export const Sender = ({ m }: { m: Message }) => (
   <span className="block min-w-0"><span className="block truncate font-semibold">{m.from_name || m.from_addr || '(no sender)'}</span>{m.from_name && <span className="block truncate text-sm text-soft">{m.from_addr}</span>}</span>
 );
+
+/** Whether a message can still be delivered by hand or deleted. Only these can be selected. */
+export const isWaiting = (m: Message): boolean => ['held', 'blocked', 'expired'].includes(m.status);
+
+/** Which messages of the list are ticked. A message that is gone or no longer waiting drops out by itself. */
+export function useSelection(items: Message[] | undefined) {
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
+  const waiting = (items ?? []).filter(isWaiting);
+  const selected = waiting.filter((m) => ticked.has(m.id));
+  return {
+    waiting, selected, has: (m: Message) => selected.includes(m), clear: () => setTicked(new Set()),
+    toggle: (m: Message) => setTicked((old) => { const next = new Set(old); if (!next.delete(m.id)) next.add(m.id); return next; }),
+    toggleAll: () => setTicked(new Set(selected.length === waiting.length ? [] : waiting.map((m) => m.id))),
+  };
+}
+export type Selection = ReturnType<typeof useSelection>;
+
+const box = 'size-4 shrink-0 cursor-pointer accent-(--post)';
+export const SelectBox = ({ m, selection }: { m: Message; selection: Selection }) =>
+  <input type="checkbox" className={box} checked={selection.has(m)} onChange={() => selection.toggle(m)} aria-label={`Select ${m.subject || '(no subject)'} from ${m.from_addr || 'unknown sender'}`} />;
+
+const BULK_DONE: Record<string, (n: number) => string> = {
+  release: (n) => (n === 1 ? '1 email was delivered without payment.' : `${n} emails were delivered without payment.`),
+  delete: (n) => (n === 1 ? '1 message was deleted.' : `${n} messages were deleted.`),
+  whitelist: (n) => (n === 1 ? '1 sender is whitelisted.' : `${n} senders are whitelisted.`),
+};
+/** Select all, and what can be done with the selected messages. The buttons are always there, so the list never jumps. */
+export function BulkBar({ selection, path, whitelist, reload }: { selection: Selection; path: string; whitelist?: boolean; reload: () => void }) {
+  const [busy, run] = useAction();
+  const toast = useToast();
+  const { waiting, selected } = selection;
+  if (!waiting.length) return null;
+  const act = (action: string) => {
+    if (action === 'delete' && !confirm(selected.length === 1 ? 'Delete this message for good?' : `Delete these ${selected.length} messages for good?`)) return;
+    void run(async () => {
+      const r = await api(path, { action, ids: selected.map((m) => m.id) });
+      toast(r.changed ? `${BULK_DONE[action]!(r.changed)}${r.released ? ` ${r.released} held ${r.released === 1 ? 'email was' : 'emails were'} delivered.` : ''}`
+        : action === 'whitelist' ? 'These senders were whitelisted already.' : 'Nothing was changed. These messages are no longer waiting.');
+      selection.clear(); reload();
+    });
+  };
+  const off = busy || !selected.length;
+  return (
+    <div className={cx('flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line bg-card px-4 py-2.5', selected.length > 0 && 'sticky top-0 z-10 shadow-sm')} role="toolbar" aria-label="Actions for the selected messages">
+      <label className="flex min-w-28 cursor-pointer items-center gap-3 text-sm font-semibold">
+        <input type="checkbox" className={box} checked={selected.length === waiting.length} onChange={selection.toggleAll}
+          ref={(el) => { if (el) el.indeterminate = selected.length > 0 && selected.length < waiting.length; }} />
+        {selected.length ? `${selected.length} selected` : 'Select all'}
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <Button small disabled={off} onClick={() => act('release')}>Deliver without payment</Button>
+        {whitelist && <Button small disabled={off} onClick={() => act('whitelist')}>Whitelist senders</Button>}
+        <Button small kind="danger" disabled={off} onClick={() => act('delete')}>Delete</Button>
+      </div>
+    </div>
+  );
+}
 
 const SOURCE: Record<string, string> = { smtp: 'Email', web: 'Web form', x402: 'Agent (x402)', internal: 'This server' };
 /** Why a message is where it is. Used by the portal and by the admin list. */

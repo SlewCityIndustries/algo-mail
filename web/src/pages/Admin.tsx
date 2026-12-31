@@ -5,7 +5,7 @@ import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import { ago, api, usd, useLoad, when } from '../lib/api';
 import { Badge, Button, Card, Check, Copy, cx, Dialog, Empty, ErrorText, Input, Loading, Notice, PageTitle, Pager, Select, Table, TextArea, useAction } from '../lib/ui';
-import { Facts, FilterBar, PaymentTable, Sender, StatusBadges, WhitelistForm, WhitelistTable, type Message } from './mail';
+import { BulkBar, Facts, FilterBar, isWaiting, PaymentTable, SelectBox, Sender, StatusBadges, WhitelistForm, WhitelistTable, useSelection, type Message } from './mail';
 
 const num = (v: FormDataEntryValue | null): number | null => (v === null || String(v).trim() === '' ? null : Number(v));
 
@@ -93,15 +93,17 @@ export function AllMessages() {
   const [open, setOpen] = useState<Message | null>(null);
   const [busy, run] = useAction();
   const { data, error, reload } = useLoad(`/admin/messages?page=${page}&q=${encodeURIComponent(q)}${status === 'all' ? '' : `&status=${status}`}`, 20000);
+  const selection = useSelection(data?.items);
   const act = (path: string, done: string) => void run(() => api(`/admin/messages/${open!.id}/${path}`, {}), done).then((ok) => { if (ok) { setOpen(null); reload(); } });
   return <>
     <PageTitle lead="Who wrote to whom, and why it is held. Message contents stay private to the recipient.">All mail</PageTitle>
     <Card>
       <FilterBar status={status} setStatus={(s) => { setStatus(s); setPage(1); }} q={q} setQ={(v) => { setQ(v); setPage(1); }} options={[['held', 'Held'], ['settling', 'Payment settling'], ['released', 'Delivered'], ['blocked', 'Blocked'], ['expired', 'Expired'], ['deleted', 'Deleted'], ['all', 'All']]} />
       <ErrorText error={error} />
-      {!data ? !error && <Loading /> : data.items.length ? <Table head={['From', 'To', 'Subject', 'Price', 'Status', 'Received', '']}>
+      <BulkBar selection={selection} path="/admin/messages/bulk" reload={reload} />
+      {!data ? !error && <Loading /> : data.items.length ? <Table head={['', 'From', 'To', 'Subject', 'Price', 'Status', 'Received', '']}>
         {data.items.map((m: Message) => <tr key={m.id}>
-          <td className="max-w-56"><Sender m={m} /></td><td className="max-w-44 truncate">{m.rcpt_addr}</td><td className="max-w-64 truncate">{m.subject || '(no subject)'}</td>
+          <td className="w-4 pr-0!">{isWaiting(m) && <SelectBox m={m} selection={selection} />}</td><td className="max-w-56"><Sender m={m} /></td><td className="max-w-44 truncate">{m.rcpt_addr}</td><td className="max-w-64 truncate">{m.subject || '(no subject)'}</td>
           <td className="whitespace-nowrap">{usd(m.price_usd)}</td><td><StatusBadges m={m} /></td><td className="whitespace-nowrap">{ago(m.received_at)}</td>
           <td className="text-right"><Button small onClick={() => setOpen(m)}>Open</Button></td></tr>)}
       </Table> : <Empty title={status === 'held' ? 'No email is waiting for payment' : 'Nothing to show'} />}

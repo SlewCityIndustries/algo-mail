@@ -8,8 +8,8 @@ import { actor, HttpError, must, requireUser, uuidParam } from './app.js';
 import { answerPrompt } from './public.js';
 import { audit, one, pool, rows, tx } from '../db.js';
 import { parseMail } from '../mime.js';
-import { releaseMessage } from '../messages.js';
-import { addWhitelist } from '../whitelist.js';
+import { bulkIds, bulkWaiting, releaseMessage } from '../messages.js';
+import { addWhitelist, checkWhitelist } from '../whitelist.js';
 import algosdk from 'algosdk';
 import { confirmPassword } from './auth.js';
 import { algorandAssets, formatAtomic } from '../pricing.js';
@@ -109,6 +109,31 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     must(await one(pool, `UPDATE messages SET status = 'deleted' WHERE id = $1 AND user_id = $2 AND status <> 'settling' RETURNING id`, [id, req.user!.id]));
     await audit(pool, actor(req), 'message.deleted', id, {}, req.ip);
     return { ok: true };
+  });
+
+  /** The same for several messages at once, and whitelisting their senders. */
+  app.post('/api/me/messages/bulk', async (req) => {
+    const b = z.object({ ids: bulkIds, action: z.enum(['release', 'delete', 'whitelist']) }).parse(req.body);
+    return tx(async (c) => {
+      if (b.action !== 'whitelist') {
+        const changed = await bulkWaiting(c, b.ids, b.action, req.user!.id);
+        for (const id of changed) await audit(c, actor(req), b.action === 'release' ? 'message.released' : 'message.deleted', id, {}, req.ip);
+        return { changed: changed.length };
+      }
+      const senders = await rows(c,
+        `SELECT DISTINCT from_addr FROM messages WHERE id = ANY($1::uuid[]) AND user_id = $2 AND from_addr <> '' AND status NOT IN ('deleted','settling') ORDER BY from_addr`,
+        [b.ids, req.user!.id]);
+      let changed = 0, released = 0;
+      for (const { from_addr: pattern } of senders) {
+        // An entry that is there already keeps its note and options.
+        if ((await checkWhitelist(c, req.user!.id, pattern, true)).result !== 'none') continue;
+        const r = await addWhitelist(c, { userId: req.user!.id, pattern });
+        if (!r) continue;
+        changed++; released += r.released;
+        await audit(c, actor(req), 'whitelist.added', r.entry.value, { scope: 'own' }, req.ip);
+      }
+      return { changed, released };
+    });
   });
 
   app.get('/api/me/whitelist', async (req) => ({

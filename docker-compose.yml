@@ -161,7 +161,7 @@ services:
       ROUNDCUBEMAIL_SMTP_SERVER: postfix
       ROUNDCUBEMAIL_SMTP_PORT: "10587"
       ROUNDCUBEMAIL_USERNAME_DOMAIN: ${MAIL_DOMAIN:?}
-      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,attachment_reminder,managesieve
+      ROUNDCUBEMAIL_PLUGINS: archive,zipdownload,attachment_reminder,managesieve,multiselect
       WEBMAIL_HOST: ${WEBMAIL_HOST:?}
       SITE_NAME: ${SITE_NAME:-AlgoMail}
       # Addresses whose X-Forwarded-For header is believed: the bundled proxy, and your own proxy's way in.
@@ -170,6 +170,8 @@ services:
     volumes:
       - ./roundcube/config.php:/var/roundcube/config/algomail.php:ro
       - ./roundcube/health.php:/health.php:ro
+      - ./roundcube/multiselect:/opt/multiselect:ro
+      - ./roundcube/plugins.sh:/entrypoint-tasks/post-setup/plugins.sh:ro
       - ./roundcube/php.ini:/usr/local/etc/php/conf.d/zz-algomail.ini:ro
     # The image unpacks the program at every start, so nothing written by an intruder survives a restart.
     # "exec" is needed for its database setup script.

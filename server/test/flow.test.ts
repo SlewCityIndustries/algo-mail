@@ -802,6 +802,29 @@ test('a reminder waits for the hour the user picked, in their time zone', async 
   await lastSent(2);
   assert.equal(await sendHeldReminders(), 1);
 });
+test('several held messages at once: deliver, delete, whitelist, and only your own', async () => {
+  const nora = (await one(pool, `INSERT INTO users (local_part) VALUES ('nora') RETURNING id`))!.id;
+  const cookie = await signIn(nora);
+  const bulk = (action: string, ids: string[], as = cookie, scope = 'me') => call('POST', `/api/${scope}/messages/bulk`, { action, ids }, as);
+  const senders = Array.from({ length: 6 }, () => `n${++serial}@friend.test`);
+  const ids: string[] = [];
+  for (const from of senders) ids.push((await mailFrom({ from, to: 'nora@example.com' })).id);
+  const state = async () => (await rows(pool, 'SELECT id, status FROM messages WHERE id = ANY($1::uuid[])', [ids])).sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id)).map((r) => r.status);
+
+  for (const bad of [[], ['x'], Array.from({ length: 51 }, () => crypto.randomUUID())]) assert.equal((await bulk('delete', bad)).status, 400);
+  assert.equal((await call('POST', '/api/me/messages/bulk', { action: 'delete', ids })).status, 401);
+  assert.equal((await bulk('delete', ids, await signIn(bob))).body.changed, 0, 'somebody else\'s mail is not touched');
+  assert.equal((await bulk('delete', ids, cookie, 'admin')).status, 403);
+
+  assert.deepEqual((await bulk('release', [ids[0]!, ids[1]!, ids[0]!])).body, { changed: 2 });
+  assert.equal((await rows(pool, `SELECT 1 FROM outbox WHERE message_id = ANY($1::uuid[]) AND kind = 'mailbox'`, [ids])).length, 2, 'each is delivered once');
+  assert.deepEqual((await bulk('delete', [ids[1]!, ids[2]!])).body, { changed: 1 }, 'delivered mail is left alone');
+  assert.deepEqual((await bulk('whitelist', [ids[2]!, ids[3]!, ids[4]!])).body, { changed: 2, released: 2 }, 'a deleted message does not count');
+  assert.deepEqual((await bulk('whitelist', [ids[3]!])).body, { changed: 0, released: 0 });
+  assert.deepEqual(await state(), ['released', 'released', 'deleted', 'released', 'released', 'held']);
+  assert.deepEqual((await bulk('delete', ids, await signIn(admin), 'admin')).body, { changed: 1 });
+  assert.equal((await rows(pool, `SELECT 1 FROM audit_log WHERE action = 'message.deleted' AND target = ANY($1::text[])`, [ids])).length, 2);
+});
 test('a deleted user leaves a note for the mailbox server', async () => {
   await pool.query('DELETE FROM users WHERE id = $1', [lena]);
   assert.ok(await one(pool, 'SELECT 1 FROM deleted_mailboxes WHERE id = $1', [lena]));

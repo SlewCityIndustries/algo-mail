@@ -196,7 +196,7 @@ prepare_secrets() {
 
 # Fingerprint of the files that containers read directly. A running container keeps seeing the old version of a
 # replaced file, and Compose does not notice such a change.
-mounted_files() { cat "$SECRETS"/* "$ROOT"/roundcube/* "$ROOT/certsync/certsync.sh" "$ROOT/postgres/roles.sh" "$ROOT/proxy/certbot.sh" | sha256sum; }
+mounted_files() { find "$ROOT/roundcube" -type f -print0 | sort -z | xargs -0 cat - "$SECRETS"/* "$ROOT/certsync/certsync.sh" "$ROOT/postgres/roles.sh" "$ROOT/proxy/certbot.sh" | sha256sum; }
 
 start_stack() {
   local -a recreate=()

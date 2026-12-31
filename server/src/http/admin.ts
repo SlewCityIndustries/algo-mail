@@ -13,7 +13,7 @@ import { randomToken, sha256 } from '../crypto.js';
 import { audit, one, pool, rows, tx } from '../db.js';
 import { parseAddress, RESERVED, USER_NAME } from '../address.js';
 import { addWhitelist } from '../whitelist.js';
-import { queueDelivery, releaseMessage } from '../messages.js';
+import { bulkIds, bulkWaiting, queueDelivery, releaseMessage } from '../messages.js';
 import { algorandCaip2, getSettings, saveSettings, settingsSchema } from '../settings.js';
 import { checkReceiver, sameNetwork } from '../algorand.js';
 import { supportedKinds } from '../x402.js';
@@ -242,6 +242,14 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     must(await one(pool, `UPDATE messages SET status = 'deleted' WHERE id = $1 AND status <> 'settling' RETURNING id`, [id]));
     await audit(pool, actor(req), 'message.deleted', id, {}, req.ip);
     return { ok: true };
+  });
+  app.post('/api/admin/messages/bulk', async (req) => {
+    const b = z.object({ ids: bulkIds, action: z.enum(['release', 'delete']) }).parse(req.body);
+    return tx(async (c) => {
+      const changed = await bulkWaiting(c, b.ids, b.action, null);
+      for (const id of changed) await audit(c, actor(req), b.action === 'release' ? 'message.released' : 'message.deleted', id, {}, req.ip);
+      return { changed: changed.length };
+    });
   });
   app.post('/api/admin/messages/:id/retry', async (req) => {
     const id = uuidParam(req);

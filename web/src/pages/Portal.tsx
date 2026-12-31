@@ -4,7 +4,7 @@
 import { useState, type FormEvent } from 'react';
 import { api, ago, bytes, usd, useLoad } from '../lib/api';
 import { Badge, Button, Card, Copy, Empty, ErrorText, Input, Loading, Notice, PageTitle, Pager, Select, useAction } from '../lib/ui';
-import { Facts, FilterBar, PaymentTable, Sender, StatusBadges, WhitelistForm, WhitelistTable, type Message } from './mail';
+import { BulkBar, Facts, FilterBar, isWaiting, PaymentTable, SelectBox, Sender, StatusBadges, WhitelistForm, WhitelistTable, useSelection, type Message } from './mail';
 import { useSession } from '../layout';
 import { useSearchParams } from 'react-router';
 
@@ -14,6 +14,7 @@ export function Messages() {
   const [page, setPage] = useState(1);
   const [open, setOpen] = useState<string | null>(null);
   const { data, error, reload } = useLoad(`/me/messages?page=${page}&q=${encodeURIComponent(q)}${status === 'all' ? '' : `&status=${status}`}`, 30000);
+  const selection = useSelection(data?.items);
   const setStatus = (s: string) => { setStatusRaw(s); setPage(1); };
   if (open) return <Reader id={open} back={() => { setOpen(null); reload(); }} />;
   const c = data?.counts;
@@ -24,11 +25,13 @@ export function Messages() {
       <FilterBar status={status} setStatus={setStatus} q={q} setQ={(v) => { setQRaw(v); setPage(1); }} options={[
         ['held', `Held${c?.held ? ` (${c.held})` : ''}`], ['released', 'Delivered'], ['blocked', `Blocked${c?.blocked ? ` (${c.blocked})` : ''}`], ['expired', 'Expired'], ['all', 'All']]} />
       <ErrorText error={error} />
+      <BulkBar selection={selection} path="/me/messages/bulk" whitelist reload={reload} />
       {!data ? !error && <Loading /> : !data.items.length ? <Empty title={q ? 'Nothing matches this search' : status === 'held' ? 'No email is waiting for payment' : 'No messages here'}>{status === 'released' && !q && 'Whitelisted and paid email is listed here as soon as it arrives.'}</Empty> : (
         <ul className="border-t border-line">
           {data.items.map((m: Message) => (
-            <li key={m.id} className="border-b border-line last:border-0">
-              <button type="button" onClick={() => setOpen(m.id)} className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-4 py-3 text-left hover:bg-sunk/60 md:grid-cols-[14rem_minmax(0,1fr)_auto_4.5rem]">
+            <li key={m.id} className="flex border-b border-line last:border-0">
+              {selection.waiting.length > 0 && <label className="flex w-11 shrink-0 cursor-pointer items-center justify-center pl-1">{isWaiting(m) && <SelectBox m={m} selection={selection} />}</label>}
+              <button type="button" onClick={() => setOpen(m.id)} className="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-4 py-3 text-left hover:bg-sunk/60 md:grid-cols-[14rem_minmax(0,1fr)_auto_4.5rem]">
                 <Sender m={m} />
                 <span className={"order-3 col-span-2 truncate md:order-none md:col-span-1"}>{m.subject || '(no subject)'}</span>
                 <span className="order-4 col-span-2 md:order-none md:col-span-1"><StatusBadges m={m} /></span>

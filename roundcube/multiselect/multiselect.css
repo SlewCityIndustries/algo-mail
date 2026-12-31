@@ -1,0 +1,51 @@
+/* Copyright (c) 2026 SlewCityIndustries. Licensed under the MIT License. See LICENSE file in the project root. */
+#multiselect-bar {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    align-items: stretch;
+    padding: 0 .25rem;
+    font-weight: normal;
+}
+/* What the bar lies over. Not "display: none", so that the skin still measures the header correctly. */
+#messagelist-header.multiselecting > :not(#multiselect-bar) {
+    visibility: hidden;
+}
+#multiselect-bar .count {
+    align-self: center;
+    min-width: 1.5rem;
+    font-weight: bold;
+}
+#multiselect-bar a {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    max-width: 5rem;
+    color: inherit;
+    font-size: .8rem;
+    line-height: 1.3;
+    text-decoration: none;
+}
+#multiselect-bar a.clear {
+    flex: 0 0 2.5rem;
+}
+#multiselect-bar a:hover,
+#multiselect-bar a:focus {
+    background-color: rgba(128, 128, 128, .15);
+}
+#multiselect-bar a::before {
+    height: 1.5rem;
+    font: 900 1.25rem/1.5rem Icons;
+}
+#multiselect-bar a.clear::before { content: "\f00d"; }
+#multiselect-bar a.archive::before { content: "\f187"; }
+#multiselect-bar a.move::before { content: "\f07c"; }
+#multiselect-bar a.all::before { content: "\f14a"; font-weight: 400; }
+#multiselect-bar a.all.on::before { font-weight: 900; }
+#multiselect-bar a.delete::before { content: "\f2ed"; font-weight: 400; }
+#multiselect-bar a.readstate::before { content: "\f2b6"; font-weight: 400; }
+#multiselect-bar a.readstate.unread::before { content: "\f0e0"; font-weight: 900; }
