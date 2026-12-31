@@ -121,6 +121,8 @@ All under **Pricing**.
 | Blocked | Spam score over the limit. No payment link was sent; you can still release it |
 | Expired | Nobody paid in time. A payment up to 7 days later still delivers it |
 
+**Reminders:** each user can choose under **Account** to be reminded of held mail by email, every 1 to 30 days. The reminder gives the number of held messages, with sender and subject of the newest 20. It is off until the user turns it on, and nothing is sent while no mail is held.
+
 **Payments** lists every payment with payer, transaction, receipt and message. *Seen on chain by this server* means that the server found the transaction itself, instead of only trusting the facilitator.
 
 **What to look at regularly:** the overview shows payment problems in red. *Could not be sent* and *Bounced* should stay near zero.

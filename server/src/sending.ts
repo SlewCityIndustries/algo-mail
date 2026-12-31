@@ -64,7 +64,8 @@ export async function submitMail(raw: Buffer, envFrom: string, envTo: string[]):
   });
 }
 
-async function deliverInternal(q: Queryable, to: Recipient, raw: Buffer, mail: Parameters<typeof insertMessage>[3]['mail']): Promise<void> {
+/** Puts mail from this server or one of its users straight into a mailbox, without payment. */
+export async function deliverInternal(q: Queryable, to: Recipient, raw: Buffer, mail: Parameters<typeof insertMessage>[3]['mail']): Promise<void> {
   const id = await insertMessage(q, await getSettings(q), to, {
     source: 'internal', status: 'held', holdReason: null, envFrom: mail.fromAddr, mail, raw, clientIp: '', auth: VERIFIED, spam: NO_SPAM, priceUsd: null,
   });

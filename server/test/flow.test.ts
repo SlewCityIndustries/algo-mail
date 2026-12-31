@@ -21,7 +21,8 @@ import { quotesFor, reconcileX402, watchPayments } from '../src/payments.js';
 import { SERVICE_FEE } from '../src/service-fee.js';
 import { getSettings } from '../src/settings.js';
 import { cleanup } from '../src/messages.js';
-import { buildForward, checkAuth } from '../src/mime.js';
+import { sendHeldReminders } from '../src/reminders.js';
+import { buildForward, checkAuth, parseMail } from '../src/mime.js';
 
 const NET = NETWORKS.testnet.caip2;
 const USDC = '10458941';
@@ -735,6 +736,44 @@ test('a bounce of sent mail is reported in the sender\'s mailbox, once', async (
   const notes = await rows(pool, `SELECT m.subject, m.status, r.raw FROM messages m JOIN message_raw r ON r.message_id = m.id WHERE m.user_id = $1 AND m.from_addr = 'mailer-daemon@example.com' ORDER BY m.received_at`, [lena]);
   assert.deepEqual(notes.map((n) => `${n.status} ${n.subject}`), ['released Delayed: Will fail', 'released Not delivered: Will fail']);
   assert.match(notes[1]!.raw.toString(), /550 no such person/);
+});
+test('a user is reminded of held mail as often as they chose, or never', async () => {
+  const rita = (await one(pool, `INSERT INTO users (local_part) VALUES ('rita') RETURNING id`))!.id;
+  const cookie = await signIn(rita);
+  const set = (days: unknown) => call('PUT', '/api/me/held-reminder', { days } as object, cookie);
+  const reminders = () => rows(pool, `SELECT m.subject, m.status, r.raw FROM messages m JOIN message_raw r ON r.message_id = m.id WHERE m.user_id = $1 AND m.source = 'internal' ORDER BY m.received_at`, [rita]);
+  const passDays = (n: number) => pool.query('UPDATE users SET held_reminded_at = held_reminded_at - make_interval(days => $2) WHERE id = $1', [rita, n]);
+  const first = await mailFrom({ from: `r${++serial}@friend.test`, to: 'rita@example.com', subject: 'Offer <b>one</b>' });
+  assert.equal(first.status, 'held');
+  assert.equal(await sendHeldReminders(), 0, 'off until the user turns it on');
+  for (const bad of [0, 31, 1.5, 'x']) assert.equal((await set(bad)).status, 400);
+  assert.equal((await call('PUT', '/api/me/held-reminder', { days: 3 })).status, 401);
+  assert.equal((await set(3)).status, 200);
+  assert.equal((await call('GET', '/api/auth/me', undefined, cookie)).body.user.heldReminderDays, 3);
+
+  assert.equal(await sendHeldReminders(), 1);
+  assert.equal(await sendHeldReminders(), 0, 'not again before the time is up');
+  const [one1] = await reminders();
+  assert.deepEqual([one1!.subject, one1!.status], ['You have 1 email held waiting for payment', 'released']);
+
+  const second = await mailFrom({ from: `r${++serial}@friend.test`, to: 'rita@example.com', subject: 'Offer two' });
+  await passDays(2);
+  assert.equal(await sendHeldReminders(), 0);
+  await passDays(1);
+  assert.equal(await sendHeldReminders(), 1);
+  const latest = (await reminders()).at(-1)!;
+  assert.equal(latest.subject, 'You have 2 emails held waiting for payment');
+  const parsed = await parseMail(latest.raw);
+  assert.match(parsed.text, /Offer <b>one<\/b>/);
+  assert.match(parsed.text, /Offer two/);
+  assert.match(parsed.html, /Offer &lt;b&gt;one/, 'a subject cannot bring its own HTML');
+
+  await passDays(3);
+  assert.equal((await set(null)).status, 200);
+  assert.equal(await sendHeldReminders(), 0, 'never means never');
+  await set(1);
+  for (const m of [first, second]) await call('POST', `/api/me/messages/${m.id}/delete`, {}, cookie);
+  assert.equal(await sendHeldReminders(), 0, 'nothing is held any more');
 });
 test('a deleted user leaves a note for the mailbox server', async () => {
   await pool.query('DELETE FROM users WHERE id = $1', [lena]);

@@ -12,6 +12,7 @@ import { reconcileX402, watchPayments } from './payments.js';
 import { refreshRates } from './pricing.js';
 import { recheckUserReceivers } from './receivers.js';
 import { recordPushAvailability } from './push.js';
+import { sendHeldReminders } from './reminders.js';
 
 /** The mail process: receives from Postfix, sends through it, fills the mailboxes, and watches for payments. */
 const dkim = { key: loadDkimKey() };
@@ -49,6 +50,7 @@ every('watch', 15, watchPayments);
 every('reconcile', 15, reconcileX402);
 every('cleanup', 3600, () => cleanup(pool));
 every('user receivers', 3600, recheckUserReceivers);
+every('held reminders', 600, sendHeldReminders);
 log.info('mailer is running');
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {

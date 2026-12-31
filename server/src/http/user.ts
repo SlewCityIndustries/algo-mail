@@ -199,6 +199,12 @@ export async function userRoutes(app: FastifyInstance): Promise<void> {
     await pool.query('UPDATE users SET display_name = $2 WHERE id = $1', [req.user!.id, b.displayName]);
     return { ok: true };
   });
+  /** How many days between reminders about held mail (reminders.ts). null: never. */
+  app.put('/api/me/held-reminder', async (req) => {
+    const b = z.object({ days: z.number().int().min(1).max(30).nullable() }).parse(req.body);
+    await pool.query('UPDATE users SET held_reminder_days = $2 WHERE id = $1', [req.user!.id, b.days]);
+    return { ok: true };
+  });
 }
 
 export const whitelistInput = z.object({

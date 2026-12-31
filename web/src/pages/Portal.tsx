@@ -3,7 +3,7 @@
 
 import { useState, type FormEvent } from 'react';
 import { api, ago, bytes, usd, useLoad } from '../lib/api';
-import { Badge, Button, Card, Copy, Empty, ErrorText, Input, Loading, Notice, PageTitle, Pager, useAction } from '../lib/ui';
+import { Badge, Button, Card, Copy, Empty, ErrorText, Input, Loading, Notice, PageTitle, Pager, Select, useAction } from '../lib/ui';
 import { Facts, FilterBar, PaymentTable, Sender, StatusBadges, WhitelistForm, WhitelistTable, type Message } from './mail';
 import { useSession } from '../layout';
 import { useSearchParams } from 'react-router';
@@ -171,6 +171,32 @@ function PaymentSettings() {
   </Card></div>;
 }
 
+const REMINDER_DAYS = [1, 2, 3, 4, 5, 6, 7, 10, 14, 21, 30];
+
+/** How often the user is reminded of email that waits for payment. */
+function HeldReminder() {
+  const { user, refresh } = useSession();
+  const [busy, run] = useAction();
+  const save = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const days = Number(new FormData(e.currentTarget).get('days')) || null;
+    void run(() => api('/me/held-reminder', { days }, 'PUT').then(refresh), days ? 'Your reminder was saved.' : 'You will not get reminders about held email.');
+  };
+  return (
+    <Card className="p-5">
+      <h2 className="font-bold">Reminders about held email</h2>
+      <p className="mt-1 text-sm text-soft">An email that says how many messages are held waiting for payment, with their subject lines. You get none while nothing is held.</p>
+      <form onSubmit={save} className="mt-4 grid gap-4">
+        <Select label="Remind me" name="days" key={user?.heldReminderDays ?? 0} defaultValue={user?.heldReminderDays ?? 0}>
+          <option value={0}>Never</option>
+          {REMINDER_DAYS.map((d) => <option key={d} value={d}>{d === 1 ? 'Every day' : `Every ${d} days`}</option>)}
+        </Select>
+        <Button type="submit" busy={busy} className="justify-self-start">Save reminder</Button>
+      </form>
+    </Card>
+  );
+}
+
 export function Account() {
   const { user, refresh } = useSession();
   const [busy, run] = useAction();
@@ -192,6 +218,7 @@ export function Account() {
           <p className="text-sm text-soft">Only an administrator can change where your email goes.</p>
           <form onSubmit={save} className="grid gap-4"><Input label="Your name" name="displayName" defaultValue={user?.displayName} maxLength={100} /><Button type="submit" busy={busy} className="justify-self-start">Save name</Button></form>
         </Card>
+        <HeldReminder />
         <Card className="p-5">
           <h2 className="font-bold">Set up a phone or mail program</h2>
           <p className="mt-1 text-sm text-soft">Add an account of the type "IMAP" or "Other" and enter:</p>

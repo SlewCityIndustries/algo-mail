@@ -6,7 +6,7 @@ import { Link, NavLink, Outlet, useNavigate } from 'react-router';
 import { api } from './lib/api';
 import { Button, cx } from './lib/ui';
 
-export interface User { address: string; displayName: string; role: 'user' | 'admin'; deliveryMode: 'local' | 'forward'; canSend: boolean; forwardTo: string | null; webmailUrl: string; mailHost: string }
+export interface User { address: string; displayName: string; role: 'user' | 'admin'; deliveryMode: 'local' | 'forward'; canSend: boolean; forwardTo: string | null; heldReminderDays: number | null; webmailUrl: string; mailHost: string }
 const Session = createContext<{ user: User | null | undefined; refresh: () => Promise<void> }>({ user: undefined, refresh: async () => {} });
 export const useSession = () => useContext(Session);
 export function SessionProvider({ children }: { children: ReactNode }) {

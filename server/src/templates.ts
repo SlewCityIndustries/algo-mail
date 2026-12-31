@@ -61,6 +61,39 @@ ${m.link}
   };
 }
 
+export function heldReminderMail(m: {
+  address: string; total: number; items: { subject: string; fromAddr: string }[]; holdDays: number; link: string; settingsLink: string;
+}): Mail {
+  const count = m.total === 1 ? '1 email' : `${m.total} emails`;
+  // Strangers write these subjects, so they stay short and on one line.
+  const line = (i: { subject: string; fromAddr: string }) => {
+    const subject = i.subject.replace(/\s+/g, ' ').trim();
+    return { subject: subject.length > 100 ? `${subject.slice(0, 99)}…` : subject || '(no subject)', from: i.fromAddr || 'unknown sender' };
+  };
+  const items = m.items.map(line);
+  const more = m.total - items.length;
+  const heading = `You have ${count} held waiting for payment`;
+  return {
+    subject: heading,
+    text: `You have ${count} to ${m.address} held waiting for payment:
+
+${items.map((i) => `- ${i.subject} (from ${i.from})`).join('\n')}${more > 0 ? `\n- and ${more} more` : ''}
+
+Each one is delivered once its sender pays. You can also deliver it without payment, whitelist the sender, or delete it:
+${m.link}
+
+Held mail expires ${m.holdDays} days after it arrives. To change how often you get this reminder, or to turn it off, open ${m.settingsLink}
+`,
+    html: page(heading, [
+      `Waiting for <strong>${esc(m.address)}</strong>:`,
+      [...items.map((i) => `<strong>${esc(i.subject)}</strong><br><span style="font-size:13px;color:#5b6475">from ${esc(i.from)}</span>`),
+        ...(more > 0 ? [`and ${more} more`] : [])].join('<br>'),
+      'Each one is delivered once its sender pays. You can also deliver it without payment, whitelist the sender, or delete it.',
+    ], { label: 'See held email', url: m.link },
+    `Held mail expires ${m.holdDays} days after it arrives. <a href="${esc(m.settingsLink)}" style="color:#5b6475">Change how often you get this reminder, or turn it off</a>.`),
+  };
+}
+
 export function invitationMail(d: Record<string, any>): Mail {
   const who = d.inviterName ? `${d.inviterName} (${d.inviterAddress})` : d.inviterAddress;
   const address = d.localPart ? `${d.localPart}@${config.domain}` : null;
